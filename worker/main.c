@@ -52,6 +52,18 @@ int main(int argc, char *argv[])
     printf("Scheduler port: %ld\n", port);
     printf("Available CPU cores: %d\n", resources.total_cores);
     printf("Total RAM: %llu MB\n", (unsigned long long)resources.total_ram_mb);
+    printf("Available RAM: %llu MB\n", (unsigned long long)resources.available_ram_mb);
 
+    printf("1-minute load average: %.2f\n", resources.load_avg_1min);
+
+    printf("5-minute load average: %.2f\n", resources.load_avg_5min);
+
+    printf("15-minute load average: %.2f\n", resources.load_avg_15min);
+
+    printf("Normalized 1-minute load: %.2f\n", resources.normalized_load_1min);
+
+    printf("Normalized 5-minute load: %.2f\n", resources.normalized_load_5min);
+
+    printf("Normalized 15-minute load: %.2f\n", resources.normalized_load_15min);
     return EXIT_SUCCESS;
 }
