@@ -4,15 +4,35 @@
 #include <stdint.h>
 
 #define DEFAULT_TCP_PORT       5050
-#define DISCOVERY_PORT         5051
+#define DISCOVERY_PORT         9999
 #define DISCOVERY_REQ          "OSN_DISCOVER"
 #define DISCOVERY_REPLY        "OSN_SCHEDULER"
+#define DISCOVERY_REPLY_FORMAT "OSN_SCHEDULER %d"
 #define DISCOVERY_RETRIES      3
 #define DISCOVERY_TIMEOUT_SEC  2
 
 #define HEARTBEAT_INTERVAL_SEC 2
 #define MAX_FRAME_SIZE         (1u << 20)
 #define MAX_TEXT_PAYLOAD       65536
+
+
+// payloads:
+// MSG_REGISTER: register_msg_t (12 bytes)
+// MSG_REGISTER_OK: register_ok_msg_t (4 bytes)
+// MSG_LOGIN: \0 ending username (<= MAX_USER_LEN, 32 bytes)
+// MSG_LOGIN_OK: empty
+// MSG_ERROR: readable error text (\0 ending string)
+// Discovery reply: UDP text message formatted as "OSN_SCHEDULER <tcp_port>"
+
+typedef struct {
+    uint32_t cores;
+    uint32_t ram_mb;
+    uint32_t gpus;
+} register_msg_t;
+
+typedef struct {
+    uint32_t worker_id;
+} register_ok_msg_t;
 
 typedef enum {
     // worker -> scheduler

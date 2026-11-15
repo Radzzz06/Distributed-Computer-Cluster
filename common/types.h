@@ -31,6 +31,7 @@ typedef struct {
     job_state_t state;
     int         priority;       // 1 best      
     int         cores, ram_mb, timeout_s;
+    int         gpus;
     int         preemptible;
     int         attempts;          
     int         deps[MAX_DEPS];
@@ -53,6 +54,7 @@ typedef struct {
     worker_state_t state;
     int            cores, ram_mb;
     int            free_cores, free_ram_mb;
+    int            gpus, free_gpus;
     double         cpu_load;
     int            njobs;
     time_t         last_heartbeat;

@@ -12,4 +12,6 @@ int discovery_find(
     int fallback_port
 );
 
+int discovery_serve(int discovery_port, int tcp_port);
+// starts udp respond listening + responds + returns 0 (success) or -1 (failure)
 #endif

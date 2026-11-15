@@ -135,7 +135,10 @@ int discovery_find(
 
             reply[received] = '\0';
 
-            if (strcmp(reply, DISCOVERY_REPLY) != 0)
+            int tcp_port = 0;
+
+            if (sscanf(reply, DISCOVERY_REPLY_FORMAT, &tcp_port) != 1 ||
+                tcp_port <= 0 || tcp_port > 65535)
             {
                 continue;
             }
@@ -150,7 +153,7 @@ int discovery_find(
                 continue;
             }
 
-            *port = DEFAULT_TCP_PORT;
+            *port = tcp_port;
 
             close(fd);
             return 0;
