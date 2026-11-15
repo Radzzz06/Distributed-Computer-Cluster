@@ -232,21 +232,32 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
                 return -1;
             }
 
-            if (expired == 1 && !child_finished)
+            /*
+             * The shell may exit while background processes still hold
+             * the output pipe open. Enforce the timeout on the whole
+             * process group, not just the original shell.
+             */
+            if (expired == 1 && (!child_finished || !pipe_finished))
             {
                 result->timed_out = 1;
+
+                /* Terminate the shell and any remaining child processes. */
                 kill(-pid, SIGKILL);
 
-                while (waitpid(pid, &status, 0) < 0)
+                /* Reap the original child only if it has not exited yet. */
+                if (!child_finished)
                 {
-                    if (errno != EINTR)
+                    while (waitpid(pid, &status, 0) < 0)
                     {
-                        close(pipe_fd[0]);
-                        return -1;
+                        if (errno != EINTR)
+                        {
+                            close(pipe_fd[0]);
+                            return -1;
+                        }
                     }
-                }
 
-                child_finished = 1;
+                    child_finished = 1;
+                }
             }
         }
     }
