@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include "resources.h"
 
 int main(int argc, char *argv[])
 {
@@ -37,24 +38,20 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long page_size = sysconf(_SC_PAGESIZE);
+    worker_resources_t resources;
 
-    // Resource detection must succeed before the Worker can register.
-    if (cores < 1 || pages < 1 || page_size < 1)
+    /* Resource detection must succeed before the Worker can register. */
+    if (worker_get_resources(&resources) != 0)
     {
-        fprintf(stderr, "Error: Could not detect system resources.\n");
+        perror("Error: Could not detect system resources");
         return EXIT_FAILURE;
     }
-
-    long long ram_mb = ((long long)pages * page_size) / (1024 * 1024);
 
     printf("Worker starting...\n");
     printf("Scheduler IP: %s\n", argv[1]);
     printf("Scheduler port: %ld\n", port);
-    printf("Available CPU cores: %ld\n", cores);
-    printf("Total RAM: %lld MB\n", ram_mb);
+    printf("Available CPU cores: %d\n", resources.total_cores);
+    printf("Total RAM: %llu MB\n", (unsigned long long)resources.total_ram_mb);
 
     return EXIT_SUCCESS;
 }
