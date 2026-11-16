@@ -3,11 +3,17 @@
 
 #include "../common/types.h"
 
+#include <stdint.h>
+
 typedef struct
 {
     int exit_code;
     int term_signal;
     int timed_out;
+
+    uint64_t current_memory_usage_mb;
+    uint64_t peak_memory_usage_mb;
+    double cpu_usage_percent;
 
     char output[OUTPUT_BUF_SIZE];
     size_t output_len;
