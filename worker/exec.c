@@ -322,8 +322,13 @@ static int apply_job_limits(const job_t *job, int drop_privileges)
 }
 
 /* Read newly appended output from the job's output file. */
-static int read_new_output(int fd, off_t *offset,
-                           worker_exec_result_t *result)
+static int read_new_output(
+    int fd,
+    off_t *offset,
+    int job_id,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context)
 {
     char buffer[4096];
 
@@ -334,6 +339,13 @@ static int read_new_output(int fd, off_t *offset,
         if (bytes > 0)
         {
             save_output(result, buffer, (size_t)bytes);
+
+            if (callback != NULL &&
+                callback(job_id, buffer, (size_t)bytes, context) != 0)
+            {
+                return -1;
+            }
+
             *offset += bytes;
         }
         else if (bytes == 0)
@@ -442,7 +454,11 @@ static void diagnose_execution_result(worker_exec_result_t *result)
     }
 }
 
-int worker_execute_job(const job_t *job, worker_exec_result_t *result)
+int worker_execute_job_with_callback(
+    const job_t *job,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context)
 {
     pid_t pid;
     int status = 0;
@@ -715,7 +731,13 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
             return -1;
         }
 
-        if (read_new_output(output_fd, &output_offset, result) != 0)
+        if (read_new_output(
+                output_fd,
+                &output_offset,
+                job->id,
+                result,
+                callback,
+                context) != 0)
         {
             kill(-pid, SIGKILL);
 
@@ -824,7 +846,13 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
     }
 
     /* Collect any output written just before the process group exited. */
-    if (read_new_output(output_fd, &output_offset, result) != 0)
+    if (read_new_output(
+            output_fd,
+            &output_offset,
+            job->id,
+            result,
+            callback,
+            context) != 0)
     {
         close(output_fd);
         cleanup_job_directory(job_directory, output_path);
@@ -861,4 +889,13 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
     cleanup_job_directory(job_directory, output_path);
 
     return 0;
+}
+
+int worker_execute_job(const job_t *job, worker_exec_result_t *result)
+{
+    return worker_execute_job_with_callback(
+        job,
+        result,
+        NULL,
+        NULL);
 }
