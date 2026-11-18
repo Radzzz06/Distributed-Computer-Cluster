@@ -18,6 +18,127 @@
 #include <unistd.h>
 #include "resources.h"
 
+typedef enum
+{
+    CHILD_STAGE_SETPGID,
+    CHILD_STAGE_CHDIR,
+    CHILD_STAGE_OPEN_OUTPUT,
+    CHILD_STAGE_DUP2,
+    CHILD_STAGE_SETGID,
+    CHILD_STAGE_SETUID,
+    CHILD_STAGE_RESOURCE_LIMITS,
+    CHILD_STAGE_EXECVP
+} child_failure_stage_t;
+
+typedef struct
+{
+    child_failure_stage_t stage;
+    int error_number;
+} child_failure_t;
+
+/* Report a child setup or execution failure to the parent. */
+static void report_child_failure(
+    int fd,
+    child_failure_stage_t stage,
+    int error_number)
+{
+    child_failure_t failure;
+    const char *data;
+    size_t remaining;
+
+    failure.stage = stage;
+    failure.error_number = error_number;
+
+    data = (const char *)&failure;
+    remaining = sizeof(failure);
+
+    while (remaining > 0)
+    {
+        ssize_t bytes = write(fd, data, remaining);
+
+        if (bytes < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            break;
+        }
+
+        data += bytes;
+        remaining -= (size_t)bytes;
+    }
+
+    _exit(stage == CHILD_STAGE_EXECVP ? 127 : 126);
+}
+
+/* Read the failure information sent by the child, if any. */
+static int read_child_failure(int fd, child_failure_t *failure)
+{
+    size_t received = 0;
+
+    while (received < sizeof(*failure))
+    {
+        ssize_t bytes = read(
+            fd,
+            (char *)failure + received,
+            sizeof(*failure) - received);
+
+        if (bytes == 0)
+        {
+            return received == 0 ? 0 : -1;
+        }
+
+        if (bytes < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            return -1;
+        }
+
+        received += (size_t)bytes;
+    }
+
+    return 1;
+}
+
+static const char *child_failure_stage_name(child_failure_stage_t stage)
+{
+    switch (stage)
+    {
+    case CHILD_STAGE_SETPGID:
+        return "setpgid";
+
+    case CHILD_STAGE_CHDIR:
+        return "chdir";
+
+    case CHILD_STAGE_OPEN_OUTPUT:
+        return "opening output file";
+
+    case CHILD_STAGE_DUP2:
+        return "redirecting output";
+
+    case CHILD_STAGE_SETGID:
+        return "setgid";
+
+    case CHILD_STAGE_SETUID:
+        return "setuid";
+
+    case CHILD_STAGE_RESOURCE_LIMITS:
+        return "applying resource limits";
+
+    case CHILD_STAGE_EXECVP:
+        return "execvp";
+
+    default:
+        return "unknown child operation";
+    }
+}
+
 /* Check whether the monotonic clock has reached the deadline. */
 static int deadline_reached(struct timespec deadline)
 {
@@ -333,6 +454,10 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
     struct timespec next_resource_sample;
     worker_process_usage_t process_usage = {0};
 
+    int error_pipe[2] = {-1, -1};
+    child_failure_t child_failure;
+    int child_failure_status = 0;
+
     char command[MAX_CMD_LEN];
     char *arguments[MAX_CMD_LEN / 2 + 2];
     char job_directory[128];
@@ -427,10 +552,32 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
         return -1;
     }
 
+    if (pipe(error_pipe) != 0)
+    {
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
+    /* The error pipe's write end must close automatically after execvp(). */
+    int flags = fcntl(error_pipe[1], F_GETFD);
+
+    if (flags < 0 ||
+        fcntl(error_pipe[1], F_SETFD, flags | FD_CLOEXEC) < 0)
+    {
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
     pid = fork();
 
     if (pid < 0)
     {
+        close(error_pipe[0]);
+        close(error_pipe[1]);
         close(output_fd);
         cleanup_job_directory(job_directory, output_path);
         return -1;
@@ -440,28 +587,37 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
     {
         int child_log_fd;
 
+        close(error_pipe[0]);
+
         /* Give this job its own process group. */
         if (setpgid(0, 0) != 0)
         {
-            _exit(126);
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_SETPGID, errno);
         }
 
         if (chdir(job_directory) != 0)
         {
-            _exit(126);
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_CHDIR, errno);
         }
 
         child_log_fd = open("output.log", O_WRONLY | O_APPEND);
 
         if (child_log_fd < 0)
         {
-            _exit(126);
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_OPEN_OUTPUT, errno);
         }
 
         if (dup2(child_log_fd, STDOUT_FILENO) < 0 ||
             dup2(child_log_fd, STDERR_FILENO) < 0)
         {
-            _exit(126);
+            int saved_errno = errno;
+            close(child_log_fd);
+
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_DUP2, saved_errno);
         }
 
         close(child_log_fd);
@@ -469,20 +625,58 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
         /* Drop root privileges before executing the submitted program. */
         if (drop_privileges)
         {
-            if (setgid(nobody->pw_gid) != 0 ||
-                setuid(nobody->pw_uid) != 0)
+            if (setgid(nobody->pw_gid) != 0)
             {
-                _exit(126);
+                report_child_failure(
+                    error_pipe[1], CHILD_STAGE_SETGID, errno);
+            }
+
+            if (setuid(nobody->pw_uid) != 0)
+            {
+                report_child_failure(
+                    error_pipe[1], CHILD_STAGE_SETUID, errno);
             }
         }
 
         if (apply_job_limits(job, drop_privileges) != 0)
         {
-            _exit(126);
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_RESOURCE_LIMITS, errno);
         }
 
         execvp(arguments[0], arguments);
-        _exit(127);
+
+        report_child_failure(
+            error_pipe[1], CHILD_STAGE_EXECVP, errno);
+    }
+
+    /* The parent does not write to the error pipe. */
+    close(error_pipe[1]);
+    error_pipe[1] = -1;
+
+    /*
+     * Successful execvp() closes the write end because of FD_CLOEXEC.
+     * A child failure sends a child_failure_t structure before exiting.
+     */
+    child_failure_status = read_child_failure(
+        error_pipe[0],
+        &child_failure);
+
+    close(error_pipe[0]);
+    error_pipe[0] = -1;
+
+    if (child_failure_status < 0)
+    {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        {
+        }
+
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
     }
 
     /* The parent also establishes the process group to reduce fork races. */
@@ -648,7 +842,19 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
         result->term_signal = WTERMSIG(status);
     }
 
-    diagnose_execution_result(result);
+    if (child_failure_status == 1)
+    {
+        snprintf(
+            result->failure_reason,
+            sizeof(result->failure_reason),
+            "Child failed during %s: %s",
+            child_failure_stage_name(child_failure.stage),
+            strerror(child_failure.error_number));
+    }
+    else
+    {
+        diagnose_execution_result(result);
+    }
 
     cleanup_job_directory(job_directory, output_path);
 
