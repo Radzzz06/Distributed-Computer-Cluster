@@ -371,6 +371,7 @@ static void update_resource_usage(pid_t pid,
 
     result->current_memory_usage_mb = usage->memory_usage_mb;
     result->cpu_usage_percent = usage->cpu_usage_percent;
+    result->page_faults = usage->page_faults;
 
     if (usage->memory_usage_mb > result->peak_memory_usage_mb)
     {
@@ -755,6 +756,7 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
                 cleanup_job_directory(job_directory, output_path);
                 return -1;
             }
+
             /* Sample resource usage approximately every 500 milliseconds. */
             if (!child_finished)
             {
