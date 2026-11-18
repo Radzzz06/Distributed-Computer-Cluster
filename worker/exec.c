@@ -257,6 +257,69 @@ static void update_resource_usage(pid_t pid,
     }
 }
 
+/* Set a human-readable explanation of how the job ended. */
+static void diagnose_execution_result(worker_exec_result_t *result)
+{
+    if (result->timed_out)
+    {
+        if (result->term_signal == SIGXCPU)
+        {
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "CPU-time limit exceeded");
+        }
+        else
+        {
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Wall-clock timeout exceeded");
+        }
+
+        return;
+    }
+
+    if (result->term_signal != 0)
+    {
+        switch (result->term_signal)
+        {
+        case SIGSEGV:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: segmentation fault");
+            break;
+
+        case SIGABRT:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: abort signal");
+            break;
+
+        case SIGFPE:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: arithmetic exception");
+            break;
+
+        case SIGILL:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: illegal instruction");
+            break;
+
+        case SIGKILL:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by SIGKILL");
+            break;
+
+        case SIGTERM:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by SIGTERM");
+            break;
+
+        default:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by signal %d", result->term_signal);
+            break;
+        }
+
+        return;
+    }
+
+    if (result->exit_code == 0)
+    {
+        snprintf(result->failure_reason, sizeof(result->failure_reason), "Completed successfully");
+    }
+    else
+    {
+        snprintf(result->failure_reason, sizeof(result->failure_reason), "Process exited with status %d", result->exit_code);
+    }
+}
+
 int worker_execute_job(const job_t *job, worker_exec_result_t *result)
 {
     pid_t pid;
@@ -584,6 +647,8 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
     {
         result->term_signal = WTERMSIG(status);
     }
+
+    diagnose_execution_result(result);
 
     cleanup_job_directory(job_directory, output_path);
 

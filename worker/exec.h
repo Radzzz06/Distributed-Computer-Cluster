@@ -15,10 +15,13 @@ typedef struct
     uint64_t peak_memory_usage_mb;
     double cpu_usage_percent;
 
+    char failure_reason[128];
+
     char output[OUTPUT_BUF_SIZE];
     size_t output_len;
     int output_truncated;
 } worker_exec_result_t;
+
 
 /*
  * Execute a job, capture its output, and enforce its timeout.
