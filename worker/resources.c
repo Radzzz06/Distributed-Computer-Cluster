@@ -31,13 +31,14 @@
 #ifdef __linux__
 
 /*
- * Read cumulative CPU time and resident memory of a process.
+ * Read cumulative CPU time, resident memory and page faults of a process.
  * CPU time is returned in nanoseconds.
  * Memory is returned in bytes.
  */
 static int get_process_details(pid_t pid,
                                uint64_t *cpu_time_ns,
-                               uint64_t *memory_bytes)
+                               uint64_t *memory_bytes,
+                               uint64_t *page_faults)
 {
     char path[64];
     char buffer[4096];
@@ -47,11 +48,13 @@ static int get_process_details(pid_t pid,
     char *save_pointer;
     uint64_t user_ticks;
     uint64_t system_ticks;
+    uint64_t minor_faults;
+    uint64_t major_faults;
     uint64_t resident_pages;
     long ticks_per_second;
     long page_size;
 
-    /* Read CPU time from /proc/<pid>/stat. */
+    /* Read CPU time and page faults from /proc/<pid>/stat. */
     snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
 
     file = fopen(path, "r");
@@ -93,7 +96,29 @@ static int get_process_details(pid_t pid,
             return -1;
         }
 
-        if (field == 14)
+        if (field == 10)
+        {
+            char *end;
+            minor_faults = strtoull(token, &end, 10);
+
+            if (*end != '\0')
+            {
+                errno = EINVAL;
+                return -1;
+            }
+        }
+        else if (field == 12)
+        {
+            char *end;
+            major_faults = strtoull(token, &end, 10);
+
+            if (*end != '\0')
+            {
+                errno = EINVAL;
+                return -1;
+            }
+        }
+        else if (field == 14)
         {
             char *end;
             user_ticks = strtoull(token, &end, 10);
@@ -118,6 +143,8 @@ static int get_process_details(pid_t pid,
 
         token = strtok_r(NULL, " ", &save_pointer);
     }
+
+    *page_faults = minor_faults + major_faults;
 
     ticks_per_second = sysconf(_SC_CLK_TCK);
 
@@ -167,13 +194,14 @@ static int get_process_details(pid_t pid,
 #ifdef __APPLE__
 
 /*
- * Read cumulative CPU time and resident memory of a process.
+ * Read cumulative CPU time, resident memory and page faults of a process.
  * CPU time is returned in nanoseconds.
  * Memory is returned in bytes.
  */
 static int get_process_details(pid_t pid,
                                uint64_t *cpu_time_ns,
-                               uint64_t *memory_bytes)
+                               uint64_t *memory_bytes,
+                               uint64_t *page_faults)
 {
     struct proc_taskinfo task_info;
 
@@ -193,6 +221,7 @@ static int get_process_details(pid_t pid,
         task_info.pti_total_system;
 
     *memory_bytes = task_info.pti_resident_size;
+    *page_faults = task_info.pti_faults;
 
     return 0;
 }
@@ -203,6 +232,7 @@ int worker_get_process_usage(pid_t pid, worker_process_usage_t *usage)
 {
     uint64_t cpu_time_ns;
     uint64_t memory_bytes;
+    uint64_t page_faults;
     struct timespec current_time;
     double elapsed_seconds;
     uint64_t cpu_difference;
@@ -218,7 +248,8 @@ int worker_get_process_usage(pid_t pid, worker_process_usage_t *usage)
     return -1;
 #endif
 
-    if (get_process_details(pid, &cpu_time_ns, &memory_bytes) != 0)
+    if (get_process_details(pid, &cpu_time_ns,
+                            &memory_bytes, &page_faults) != 0)
     {
         return -1;
     }
@@ -230,6 +261,8 @@ int worker_get_process_usage(pid_t pid, worker_process_usage_t *usage)
 
     usage->memory_usage_mb =
         memory_bytes / (1024ULL * 1024ULL);
+
+    usage->page_faults = page_faults;
 
     /*
      * The first sample establishes a baseline.
