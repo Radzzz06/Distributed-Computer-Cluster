@@ -5,12 +5,139 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "resources.h"
+
+typedef enum
+{
+    CHILD_STAGE_SETPGID,
+    CHILD_STAGE_CHDIR,
+    CHILD_STAGE_OPEN_OUTPUT,
+    CHILD_STAGE_DUP2,
+    CHILD_STAGE_SETGID,
+    CHILD_STAGE_SETUID,
+    CHILD_STAGE_RESOURCE_LIMITS,
+    CHILD_STAGE_EXECVP
+} child_failure_stage_t;
+
+typedef struct
+{
+    child_failure_stage_t stage;
+    int error_number;
+} child_failure_t;
+
+/* Report a child setup or execution failure to the parent. */
+static void report_child_failure(
+    int fd,
+    child_failure_stage_t stage,
+    int error_number)
+{
+    child_failure_t failure;
+    const char *data;
+    size_t remaining;
+
+    failure.stage = stage;
+    failure.error_number = error_number;
+
+    data = (const char *)&failure;
+    remaining = sizeof(failure);
+
+    while (remaining > 0)
+    {
+        ssize_t bytes = write(fd, data, remaining);
+
+        if (bytes < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            break;
+        }
+
+        data += bytes;
+        remaining -= (size_t)bytes;
+    }
+
+    _exit(stage == CHILD_STAGE_EXECVP ? 127 : 126);
+}
+
+/* Read the failure information sent by the child, if any. */
+static int read_child_failure(int fd, child_failure_t *failure)
+{
+    size_t received = 0;
+
+    while (received < sizeof(*failure))
+    {
+        ssize_t bytes = read(
+            fd,
+            (char *)failure + received,
+            sizeof(*failure) - received);
+
+        if (bytes == 0)
+        {
+            return received == 0 ? 0 : -1;
+        }
+
+        if (bytes < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            return -1;
+        }
+
+        received += (size_t)bytes;
+    }
+
+    return 1;
+}
+
+static const char *child_failure_stage_name(child_failure_stage_t stage)
+{
+    switch (stage)
+    {
+    case CHILD_STAGE_SETPGID:
+        return "setpgid";
+
+    case CHILD_STAGE_CHDIR:
+        return "chdir";
+
+    case CHILD_STAGE_OPEN_OUTPUT:
+        return "opening output file";
+
+    case CHILD_STAGE_DUP2:
+        return "redirecting output";
+
+    case CHILD_STAGE_SETGID:
+        return "setgid";
+
+    case CHILD_STAGE_SETUID:
+        return "setuid";
+
+    case CHILD_STAGE_RESOURCE_LIMITS:
+        return "applying resource limits";
+
+    case CHILD_STAGE_EXECVP:
+        return "execvp";
+
+    default:
+        return "unknown child operation";
+    }
+}
 
 /* Check whether the monotonic clock has reached the deadline. */
 static int deadline_reached(struct timespec deadline)
@@ -51,14 +178,310 @@ static void save_output(worker_exec_result_t *result,
     }
 }
 
-int worker_execute_job(const job_t *job, worker_exec_result_t *result)
+/*
+ * Split a command into arguments for execvp().
+ * Supports whitespace, single quotes, double quotes and backslash escapes.
+ * Shell operators such as && and | are not interpreted.
+ */
+static int parse_command(char *command, char *arguments[], size_t max_arguments)
 {
-    int pipe_fd[2];
+    char *read_pos = command;
+    char *write_pos = command;
+    size_t count = 0;
+
+    while (*read_pos != '\0')
+    {
+        while (*read_pos == ' ' || *read_pos == '\t' ||
+               *read_pos == '\n')
+        {
+            read_pos++;
+        }
+
+        if (*read_pos == '\0')
+        {
+            break;
+        }
+
+        if (count + 1 >= max_arguments)
+        {
+            errno = E2BIG;
+            return -1;
+        }
+
+        arguments[count++] = write_pos;
+
+        char quote = '\0';
+
+        while (*read_pos != '\0')
+        {
+            if (quote == '\0' &&
+                (*read_pos == ' ' || *read_pos == '\t' ||
+                 *read_pos == '\n'))
+            {
+                read_pos++;
+                break;
+            }
+
+            if (*read_pos == '\\' && quote != '\'')
+            {
+                read_pos++;
+
+                if (*read_pos == '\0')
+                {
+                    errno = EINVAL;
+                    return -1;
+                }
+
+                *write_pos++ = *read_pos++;
+            }
+            else if ((*read_pos == '\'' || *read_pos == '"') &&
+                     (quote == '\0' || quote == *read_pos))
+            {
+                if (quote == '\0')
+                {
+                    quote = *read_pos;
+                }
+                else
+                {
+                    quote = '\0';
+                }
+
+                read_pos++;
+            }
+            else
+            {
+                *write_pos++ = *read_pos++;
+            }
+        }
+
+        if (quote != '\0')
+        {
+            errno = EINVAL;
+            return -1;
+        }
+
+        *write_pos++ = '\0';
+    }
+
+    arguments[count] = NULL;
+
+    if (count == 0)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Apply the resource limits requested for this job. */
+static int apply_job_limits(const job_t *job, int drop_privileges)
+{
+    struct rlimit limit;
+
+    if (job->timeout_s > 0)
+    {
+        limit.rlim_cur = (rlim_t)job->timeout_s;
+        limit.rlim_max = (rlim_t)job->timeout_s + 1;
+
+        if (setrlimit(RLIMIT_CPU, &limit) != 0)
+        {
+            return -1;
+        }
+    }
+
+#ifdef RLIMIT_AS
+    if (job->ram_mb > 0)
+    {
+        limit.rlim_cur = (rlim_t)job->ram_mb * 1024 * 1024;
+        limit.rlim_max = limit.rlim_cur;
+
+        if (setrlimit(RLIMIT_AS, &limit) != 0)
+        {
+            return -1;
+        }
+    }
+#endif
+
+    /*
+     * RLIMIT_NPROC applies to all processes owned by a user,
+     * not just this job. Apply it only when jobs run as nobody.
+     */
+    if (drop_privileges)
+    {
+        limit.rlim_cur = 64;
+        limit.rlim_max = 64;
+
+        if (setrlimit(RLIMIT_NPROC, &limit) != 0)
+        {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/* Read newly appended output from the job's output file. */
+static int read_new_output(
+    int fd,
+    off_t *offset,
+    int job_id,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context)
+{
+    char buffer[4096];
+
+    while (1)
+    {
+        ssize_t bytes = pread(fd, buffer, sizeof(buffer), *offset);
+
+        if (bytes > 0)
+        {
+            save_output(result, buffer, (size_t)bytes);
+
+            if (callback != NULL &&
+                callback(job_id, buffer, (size_t)bytes, context) != 0)
+            {
+                return -1;
+            }
+
+            *offset += bytes;
+        }
+        else if (bytes == 0)
+        {
+            return 0;
+        }
+        else if (errno == EINTR)
+        {
+            continue;
+        }
+        else
+        {
+            return -1;
+        }
+    }
+}
+
+/* Remove the temporary directory and its output file. */
+static void cleanup_job_directory(const char *directory,
+                                  const char *output_path)
+{
+    unlink(output_path);
+    rmdir(directory);
+}
+
+/* Update the job's resource usage information when a sample succeeds. */
+static void update_resource_usage(pid_t pid,
+                                  worker_process_usage_t *usage,
+                                  worker_exec_result_t *result)
+{
+    if (worker_get_process_usage(pid, usage) != 0)
+    {
+        return;
+    }
+
+    result->current_memory_usage_mb = usage->memory_usage_mb;
+    result->cpu_usage_percent = usage->cpu_usage_percent;
+    result->page_faults = usage->page_faults;
+
+    if (usage->memory_usage_mb > result->peak_memory_usage_mb)
+    {
+        result->peak_memory_usage_mb = usage->memory_usage_mb;
+    }
+}
+
+/* Set a human-readable explanation of how the job ended. */
+static void diagnose_execution_result(worker_exec_result_t *result)
+{
+    if (result->timed_out)
+    {
+        if (result->term_signal == SIGXCPU)
+        {
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "CPU-time limit exceeded");
+        }
+        else
+        {
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Wall-clock timeout exceeded");
+        }
+
+        return;
+    }
+
+    if (result->term_signal != 0)
+    {
+        switch (result->term_signal)
+        {
+        case SIGSEGV:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: segmentation fault");
+            break;
+
+        case SIGABRT:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: abort signal");
+            break;
+
+        case SIGFPE:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: arithmetic exception");
+            break;
+
+        case SIGILL:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: illegal instruction");
+            break;
+
+        case SIGKILL:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by SIGKILL");
+            break;
+
+        case SIGTERM:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by SIGTERM");
+            break;
+
+        default:
+            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by signal %d", result->term_signal);
+            break;
+        }
+
+        return;
+    }
+
+    if (result->exit_code == 0)
+    {
+        snprintf(result->failure_reason, sizeof(result->failure_reason), "Completed successfully");
+    }
+    else
+    {
+        snprintf(result->failure_reason, sizeof(result->failure_reason), "Process exited with status %d", result->exit_code);
+    }
+}
+
+int worker_execute_job_with_callback(
+    const job_t *job,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context)
+{
     pid_t pid;
     int status = 0;
     int child_finished = 0;
-    int pipe_finished = 0;
+    int timed_out = 0;
+    int output_fd = -1;
+    int log_fd = -1;
+    off_t output_offset = 0;
     struct timespec deadline;
+    struct timespec next_resource_sample;
+    worker_process_usage_t process_usage = {0};
+
+    int error_pipe[2] = {-1, -1};
+    child_failure_t child_failure;
+    int child_failure_status = 0;
+
+    char command[MAX_CMD_LEN];
+    char *arguments[MAX_CMD_LEN / 2 + 2];
+    char job_directory[128];
+    char output_path[160];
+
+    struct passwd *nobody = NULL;
+    int drop_privileges = (geteuid() == 0);
 
     if (job == NULL || result == NULL || job->cmd[0] == '\0')
     {
@@ -69,18 +492,100 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
     memset(result, 0, sizeof(*result));
     result->exit_code = -1;
 
+    /* Parse the command before creating the child process. */
+    memcpy(command, job->cmd, sizeof(command));
+    command[sizeof(command) - 1] = '\0';
+
+    if (parse_command(command, arguments,
+                      sizeof(arguments) / sizeof(arguments[0])) != 0)
+    {
+        return -1;
+    }
+
+    /* Prepare the per-job working directory and output file. */
+    if (snprintf(job_directory, sizeof(job_directory),
+                 "/tmp/osn_job_%d", job->id) >= (int)sizeof(job_directory) ||
+        snprintf(output_path, sizeof(output_path),
+                 "%s/output.log", job_directory) >= (int)sizeof(output_path))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    if (mkdir(job_directory, 0700) != 0)
+    {
+        return -1;
+    }
+
+    log_fd = open(output_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+
+    if (log_fd < 0)
+    {
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
+    close(log_fd);
+
+    /*
+     * Root creates the job files first, then gives ownership to nobody
+     * so the job can access its working directory after dropping privileges.
+     */
+    if (drop_privileges)
+    {
+        nobody = getpwnam("nobody");
+
+        if (nobody == NULL ||
+            chown(job_directory, nobody->pw_uid, nobody->pw_gid) != 0 ||
+            chown(output_path, nobody->pw_uid, nobody->pw_gid) != 0)
+        {
+            cleanup_job_directory(job_directory, output_path);
+            return -1;
+        }
+    }
+    else
+    {
+        fprintf(stderr,
+                "Warning: Worker is not running as root; "
+                "job privilege dropping is disabled.\n");
+    }
+
     if (job->timeout_s > 0)
     {
         if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
         {
+            cleanup_job_directory(job_directory, output_path);
             return -1;
         }
 
         deadline.tv_sec += job->timeout_s;
     }
 
-    if (pipe(pipe_fd) < 0)
+    output_fd = open(output_path, O_RDONLY);
+
+    if (output_fd < 0)
     {
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
+    if (pipe(error_pipe) != 0)
+    {
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
+    /* The error pipe's write end must close automatically after execvp(). */
+    int flags = fcntl(error_pipe[1], F_GETFD);
+
+    if (flags < 0 ||
+        fcntl(error_pipe[1], F_SETFD, flags | FD_CLOEXEC) < 0)
+    {
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
         return -1;
     }
 
@@ -88,117 +593,162 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
 
     if (pid < 0)
     {
-        close(pipe_fd[0]);
-        close(pipe_fd[1]);
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
         return -1;
     }
 
     if (pid == 0)
     {
-        close(pipe_fd[0]);
+        int child_log_fd;
 
-        /* Put the job in its own process group for timeout termination. */
-        if (setpgid(0, 0) < 0)
+        close(error_pipe[0]);
+
+        /* Give this job its own process group. */
+        if (setpgid(0, 0) != 0)
         {
-            _exit(126);
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_SETPGID, errno);
         }
 
-        if (dup2(pipe_fd[1], STDOUT_FILENO) < 0 ||
-            dup2(pipe_fd[1], STDERR_FILENO) < 0)
+        if (chdir(job_directory) != 0)
         {
-            _exit(126);
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_CHDIR, errno);
         }
 
-        close(pipe_fd[1]);
+        child_log_fd = open("output.log", O_WRONLY | O_APPEND);
 
-        execl("/bin/sh", "sh", "-c", job->cmd, (char *)NULL);
-        _exit(127);
+        if (child_log_fd < 0)
+        {
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_OPEN_OUTPUT, errno);
+        }
+
+        if (dup2(child_log_fd, STDOUT_FILENO) < 0 ||
+            dup2(child_log_fd, STDERR_FILENO) < 0)
+        {
+            int saved_errno = errno;
+            close(child_log_fd);
+
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_DUP2, saved_errno);
+        }
+
+        close(child_log_fd);
+
+        /* Drop root privileges before executing the submitted program. */
+        if (drop_privileges)
+        {
+            if (setgid(nobody->pw_gid) != 0)
+            {
+                report_child_failure(
+                    error_pipe[1], CHILD_STAGE_SETGID, errno);
+            }
+
+            if (setuid(nobody->pw_uid) != 0)
+            {
+                report_child_failure(
+                    error_pipe[1], CHILD_STAGE_SETUID, errno);
+            }
+        }
+
+        if (apply_job_limits(job, drop_privileges) != 0)
+        {
+            report_child_failure(
+                error_pipe[1], CHILD_STAGE_RESOURCE_LIMITS, errno);
+        }
+
+        execvp(arguments[0], arguments);
+
+        report_child_failure(
+            error_pipe[1], CHILD_STAGE_EXECVP, errno);
     }
 
-    close(pipe_fd[1]);
+    /* The parent does not write to the error pipe. */
+    close(error_pipe[1]);
+    error_pipe[1] = -1;
 
     /*
-     * The parent also attempts to establish the process group.
-     * This reduces the race between fork() and timeout handling.
+     * Successful execvp() closes the write end because of FD_CLOEXEC.
+     * A child failure sends a child_failure_t structure before exiting.
      */
-    if (setpgid(pid, pid) < 0 && errno != EACCES && errno != ESRCH)
-    {
-        kill(pid, SIGKILL);
-        close(pipe_fd[0]);
-        waitpid(pid, NULL, 0);
-        return -1;
-    }
+    child_failure_status = read_child_failure(
+        error_pipe[0],
+        &child_failure);
 
-    int flags = fcntl(pipe_fd[0], F_GETFL, 0);
+    close(error_pipe[0]);
+    error_pipe[0] = -1;
 
-    if (flags < 0 || fcntl(pipe_fd[0], F_SETFL, flags | O_NONBLOCK) < 0)
+    if (child_failure_status < 0)
     {
         kill(-pid, SIGKILL);
-        close(pipe_fd[0]);
-        waitpid(pid, NULL, 0);
+        kill(pid, SIGKILL);
+
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        {
+        }
+
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
         return -1;
     }
 
-    while (!child_finished || !pipe_finished)
+    /* The parent also establishes the process group to reduce fork races. */
+    if (setpgid(pid, pid) != 0 && errno != EACCES && errno != ESRCH)
     {
-        struct pollfd descriptor;
-        descriptor.fd = pipe_fd[0];
-        descriptor.events = POLLIN | POLLHUP;
-        descriptor.revents = 0;
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
 
-        int poll_result = poll(&descriptor, 1, 50);
+    /* Make the first resource sample immediately. */
+    next_resource_sample.tv_sec = 0;
+    next_resource_sample.tv_nsec = 0;
 
-        if (poll_result < 0 && errno != EINTR)
+    /*
+     * Keep checking the output file and child status.
+     * The process-group check also accounts for descendants that outlive
+     * the original process.
+     */
+    while (!child_finished)
+    {
+        if (poll(NULL, 0, 50) < 0 && errno != EINTR)
         {
             kill(-pid, SIGKILL);
-            close(pipe_fd[0]);
+
             if (!child_finished)
             {
-                waitpid(pid, NULL, 0);
+                waitpid(pid, &status, 0);
             }
+
+            close(output_fd);
+            cleanup_job_directory(job_directory, output_path);
             return -1;
         }
 
-        /* Read everything currently available without blocking. */
-        if (!pipe_finished &&
-            (poll_result > 0 || poll_result == 0))
+        if (read_new_output(
+                output_fd,
+                &output_offset,
+                job->id,
+                result,
+                callback,
+                context) != 0)
         {
-            char buffer[4096];
+            kill(-pid, SIGKILL);
 
-            while (1)
+            if (!child_finished)
             {
-                ssize_t bytes = read(pipe_fd[0], buffer, sizeof(buffer));
-
-                if (bytes > 0)
-                {
-                    save_output(result, buffer, (size_t)bytes);
-                }
-                else if (bytes == 0)
-                {
-                    pipe_finished = 1;
-                    break;
-                }
-                else
-                {
-                    if (errno == EINTR)
-                    {
-                        continue;
-                    }
-
-                    if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    {
-                        break;
-                    }
-
-                    kill(-pid, SIGKILL);
-                    close(pipe_fd[0]);
-                    if (!child_finished)
-                    {
-                        waitpid(pid, NULL, 0);
-                    }
-                    return -1;
-                }
+                waitpid(pid, &status, 0);
             }
+
+            close(output_fd);
+            cleanup_job_directory(job_directory, output_path);
+            return -1;
         }
 
         if (!child_finished)
@@ -208,50 +758,83 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
             if (wait_result == pid)
             {
                 child_finished = 1;
+
+                /* SIGXCPU means the CPU-time resource limit was reached. */
+                if (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)
+                {
+                    timed_out = 1;
+                }
+
+                /*
+                 * Terminate any background processes left in this job's
+                 * process group after the main process exits.
+                 */
+                kill(-pid, SIGKILL);
             }
             else if (wait_result < 0 && errno != EINTR)
             {
                 kill(-pid, SIGKILL);
-                close(pipe_fd[0]);
+                close(output_fd);
+                cleanup_job_directory(job_directory, output_path);
                 return -1;
+            }
+
+            /* Sample resource usage approximately every 500 milliseconds. */
+            if (!child_finished)
+            {
+                struct timespec now;
+
+                if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+                    (now.tv_sec > next_resource_sample.tv_sec ||
+                     (now.tv_sec == next_resource_sample.tv_sec &&
+                      now.tv_nsec >= next_resource_sample.tv_nsec)))
+                {
+                    update_resource_usage(pid, &process_usage, result);
+
+                    next_resource_sample = now;
+                    next_resource_sample.tv_nsec += 500000000L;
+
+                    if (next_resource_sample.tv_nsec >= 1000000000L)
+                    {
+                        next_resource_sample.tv_sec++;
+                        next_resource_sample.tv_nsec -= 1000000000L;
+                    }
+                }
             }
         }
 
-        if (job->timeout_s > 0 && !result->timed_out)
+        if (job->timeout_s > 0 && !timed_out)
         {
             int expired = deadline_reached(deadline);
 
             if (expired < 0)
             {
                 kill(-pid, SIGKILL);
-                close(pipe_fd[0]);
+
                 if (!child_finished)
                 {
-                    waitpid(pid, NULL, 0);
+                    waitpid(pid, &status, 0);
                 }
+
+                close(output_fd);
+                cleanup_job_directory(job_directory, output_path);
                 return -1;
             }
 
-            /*
-             * The shell may exit while background processes still hold
-             * the output pipe open. Enforce the timeout on the whole
-             * process group, not just the original shell.
-             */
-            if (expired == 1 && (!child_finished || !pipe_finished))
+            if (expired == 1 &&
+                !child_finished)
             {
-                result->timed_out = 1;
-
-                /* Terminate the shell and any remaining child processes. */
+                timed_out = 1;
                 kill(-pid, SIGKILL);
 
-                /* Reap the original child only if it has not exited yet. */
                 if (!child_finished)
                 {
                     while (waitpid(pid, &status, 0) < 0)
                     {
                         if (errno != EINTR)
                         {
-                            close(pipe_fd[0]);
+                            close(output_fd);
+                            cleanup_job_directory(job_directory, output_path);
                             return -1;
                         }
                     }
@@ -262,7 +845,23 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
         }
     }
 
-    close(pipe_fd[0]);
+    /* Collect any output written just before the process group exited. */
+    if (read_new_output(
+            output_fd,
+            &output_offset,
+            job->id,
+            result,
+            callback,
+            context) != 0)
+    {
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
+    close(output_fd);
+
+    result->timed_out = timed_out;
 
     if (WIFEXITED(status))
     {
@@ -273,5 +872,30 @@ int worker_execute_job(const job_t *job, worker_exec_result_t *result)
         result->term_signal = WTERMSIG(status);
     }
 
+    if (child_failure_status == 1)
+    {
+        snprintf(
+            result->failure_reason,
+            sizeof(result->failure_reason),
+            "Child failed during %s: %s",
+            child_failure_stage_name(child_failure.stage),
+            strerror(child_failure.error_number));
+    }
+    else
+    {
+        diagnose_execution_result(result);
+    }
+
+    cleanup_job_directory(job_directory, output_path);
+
     return 0;
+}
+
+int worker_execute_job(const job_t *job, worker_exec_result_t *result)
+{
+    return worker_execute_job_with_callback(
+        job,
+        result,
+        NULL,
+        NULL);
 }

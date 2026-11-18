@@ -3,11 +3,27 @@
 
 #include "../common/types.h"
 
+#include <stddef.h>
+#include <stdint.h>
+
+typedef int (*worker_output_callback_t)(
+    int job_id,
+    const char *data,
+    size_t length,
+    void *context);
+
 typedef struct
 {
     int exit_code;
     int term_signal;
     int timed_out;
+
+    uint64_t current_memory_usage_mb;
+    uint64_t peak_memory_usage_mb;
+    uint64_t page_faults;
+    double cpu_usage_percent;
+
+    char failure_reason[128];
 
     char output[OUTPUT_BUF_SIZE];
     size_t output_len;
@@ -19,5 +35,14 @@ typedef struct
  * Returns 0 if execution was monitored successfully, -1 on system error.
  */
 int worker_execute_job(const job_t *job, worker_exec_result_t *result);
+
+/*
+ * Execute a job and forward newly available output through a callback.
+ */
+int worker_execute_job_with_callback(
+    const job_t *job,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context);
 
 #endif
