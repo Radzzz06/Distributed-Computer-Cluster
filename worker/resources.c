@@ -259,6 +259,7 @@ int worker_get_process_usage(pid_t pid, worker_process_usage_t *usage)
         return -1;
     }
 
+    usage->memory_usage_bytes = memory_bytes;
     usage->memory_usage_mb =
         memory_bytes / (1024ULL * 1024ULL);
 
@@ -280,8 +281,7 @@ int worker_get_process_usage(pid_t pid, worker_process_usage_t *usage)
 
     elapsed_seconds =
         (double)(current_time.tv_sec - usage->previous_sample_time.tv_sec) +
-        (double)(current_time.tv_nsec - usage->previous_sample_time.tv_nsec)
-            / 1000000000.0;
+        (double)(current_time.tv_nsec - usage->previous_sample_time.tv_nsec) / 1000000000.0;
 
     if (elapsed_seconds <= 0.0 ||
         cpu_time_ns < usage->previous_cpu_time_ns)

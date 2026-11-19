@@ -22,6 +22,7 @@ typedef struct
 
 typedef struct
 {
+    uint64_t memory_usage_bytes;
     uint64_t memory_usage_mb;
     uint64_t page_faults;
     double cpu_usage_percent;

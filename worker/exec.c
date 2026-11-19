@@ -394,6 +394,12 @@ static void update_resource_usage(pid_t pid,
 /* Set a human-readable explanation of how the job ended. */
 static void diagnose_execution_result(worker_exec_result_t *result)
 {
+    if (result->memory_limit_exceeded)
+    {
+        snprintf(result->failure_reason, sizeof(result->failure_reason), "Memory limit exceeded");
+        return;
+    }
+
     if (result->timed_out)
     {
         if (result->term_signal == SIGXCPU)
@@ -790,6 +796,28 @@ int worker_execute_job_with_callback(
                       now.tv_nsec >= next_resource_sample.tv_nsec)))
                 {
                     update_resource_usage(pid, &process_usage, result);
+
+#ifdef __APPLE__
+                    if (job->ram_mb > 0 &&
+                        process_usage.memory_usage_bytes >
+                            (uint64_t)job->ram_mb * 1024ULL * 1024ULL)
+                    {
+                        result->memory_limit_exceeded = 1;
+                        kill(-pid, SIGKILL);
+
+                        while (waitpid(pid, &status, 0) < 0)
+                        {
+                            if (errno != EINTR)
+                            {
+                                close(output_fd);
+                                cleanup_job_directory(job_directory, output_path);
+                                return -1;
+                            }
+                        }
+
+                        child_finished = 1;
+                    }
+#endif
 
                     next_resource_sample = now;
                     next_resource_sample.tv_nsec += 500000000L;

@@ -17,6 +17,7 @@ typedef struct
     int exit_code;
     int term_signal;
     int timed_out;
+    int memory_limit_exceeded;
 
     uint64_t current_memory_usage_mb;
     uint64_t peak_memory_usage_mb;
