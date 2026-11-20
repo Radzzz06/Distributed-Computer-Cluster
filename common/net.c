@@ -86,12 +86,11 @@ int msg_send(int fd, uint8_t type, const void *payload, uint32_t plen)
         return -1;
     }
 
-    if (send_all(fd, &type, sizeof(type)) < 0)
-    {
-        return -1;
-    }
+    unsigned char header[5];
+    header[0] = type;
+    memcpy(header + 1, &length, sizeof(length));
 
-    if (send_all(fd, &length, sizeof(length)) < 0)
+    if (send_all(fd, header, sizeof(header)) < 0)
     {
         return -1;
     }
