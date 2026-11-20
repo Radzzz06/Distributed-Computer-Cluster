@@ -15,14 +15,30 @@
 #define MAX_FRAME_SIZE         (1u << 20)
 #define MAX_TEXT_PAYLOAD       65536
 
+#define BINARY_CHUNK           (256u * 1024u)
+#define MAX_CHECKPOINT_SIZE    (512u * 1024u)
 
-// payloads:
-// MSG_REGISTER: register_msg_t (12 bytes)
-// MSG_REGISTER_OK: register_ok_msg_t (4 bytes)
-// MSG_LOGIN: \0 ending username (<= MAX_USER_LEN, 32 bytes)
-// MSG_LOGIN_OK: empty
-// MSG_ERROR: readable error text (\0 ending string)
-// Discovery reply: UDP text message formatted as "OSN_SCHEDULER <tcp_port>"
+#define HEARTBEAT_MISSES_DEAD  3
+#define AGING_INTERVAL_SEC     10
+#define OUTPUT_POLL_MS         500
+#define CHECKPOINT_POLL_MS     500
+#define MIGRATE_GRACE_SEC      2
+#define FIRST_WORKER_ID        1001
+#define QUEUE_FULL_REPLY       "QUEUE_FULL"
+
+#define JOB_RESULT_OK          "OK"
+#define JOB_RESULT_FAIL        "FAIL"
+#define JOB_RESULT_KILLED      "KILLED"
+
+#define JOB_DIR_FMT            "/tmp/osn_job_%d"
+#define JOB_OUTPUT_NAME        "output.log"
+#define CHECKPOINT_DIR_NAME    "checkpoint"
+#define CHECKPOINT_FILE_NAME   "state"
+#define ENV_CHECKPOINT_DIR     "OSN_CHECKPOINT_DIR"
+#define ENV_CACHE_DIR          "OSN_CACHE_DIR"
+#define ENV_CACHE_SIZE_MB      "OSN_CACHE_SIZE_MB"
+#define DEFAULT_CACHE_DIR      "cache"
+#define DEFAULT_CACHE_SIZE_MB  512
 
 typedef struct {
     uint32_t cores;
@@ -36,33 +52,34 @@ typedef struct {
 
 typedef enum {
     // worker -> scheduler
-    MSG_REGISTER = 1,    
-    MSG_HEARTBEAT,       
-    MSG_JOB_OUTPUT,      
-    MSG_JOB_DONE,        
-    MSG_BINARY_MISSING,  
-    MSG_CACHE_REPORT,    
-    MSG_CHECKPOINT_DATA, 
-    MSG_DRAIN_NOTICE,    
+    MSG_REGISTER = 1, // register_msg_t (12 bytes) - in host byte order
+    MSG_HEARTBEAT, // HB <cpu_load> <countofjobs> \nT <id> <ram_mb> <page_faults> <cpu_ms> for all running jobs
+    MSG_JOB_OUTPUT, // <job_id>\n <raw output bytes>
+    MSG_JOB_DONE, // <job_id> <result> <kill_reason>\n<diagnosis> (0 if none)
+    MSG_BINARY_MISSING, // <job_id>
+    MSG_CACHE_REPORT, // hash per line
+    MSG_CHECKPOINT_DATA, // <job_id> <ckpt_num>\n <raw bytes>
+    MSG_DRAIN_NOTICE, // empty
 
     // scheduler -> worker
-    MSG_REGISTER_OK = 40,
-    MSG_JOB_ASSIGN,      
-    MSG_KILL,            
-    MSG_BINARY_SEND,     
-    MSG_BINARY_CACHED,   
-    MSG_CHECKPOINT_PUSH, 
+    MSG_REGISTER_OK = 40, // register_ok_msg_t (4 bytes) - host byte order
+    MSG_JOB_ASSIGN, // <id> <cores> <ram_mb> <gpus> <timeout_s> <hash> <user>\n<cmd>
+    MSG_KILL, // <job_id> <reason>
+    MSG_BINARY_SEND, // <job_id> <hash> <offset> <total> <name>\n<raw bytes>
+    MSG_BINARY_CACHED, // <job_id> <hash>
+    MSG_CHECKPOINT_PUSH, // <job_id> <ckpt_num>\n<raw bytes>
 
     // client -> scheduler
-    MSG_LOGIN = 80,      
-    MSG_CMD,
+    MSG_LOGIN = 80, //username\0
+    MSG_CMD, // MSG_CMD: one command line as typed: nodes, submit <binary>
+    // <flags>, status <id>, logs <id> [-f], unfollow <id>, cancel <id>, migrate <id>, crons, cancel-cron <id>
 
     //scheduler -> client
-    MSG_LOGIN_OK = 120,
-    MSG_CMD_REPLY,       
-    MSG_EVENT,           
-    MSG_LOG_DATA,        
-    MSG_ERROR
+    MSG_LOGIN_OK = 120, //empty
+    MSG_CMD_REPLY, // multiple lines
+    MSG_EVENT, // text w no prefix, client prints[Event] before
+    MSG_LOG_DATA, // <job_id> <0|1>\n<raw bytes> / 1 means finished
+    MSG_ERROR // one line (full queue/bad login/reg)
 } msg_type_t;
 
 typedef enum {
