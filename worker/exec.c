@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "resources.h"
 
 typedef enum
@@ -35,6 +36,113 @@ typedef struct
     child_failure_stage_t stage;
     int error_number;
 } child_failure_t;
+
+typedef struct
+{
+    int job_id;
+    int cancel_requested;
+    int active;
+} active_job_t;
+
+static active_job_t active_jobs[MAX_JOBS];
+static pthread_mutex_t active_jobs_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Register a job so another thread can request its cancellation. */
+static int register_active_job(int job_id)
+{
+    int free_slot = -1;
+
+    pthread_mutex_lock(&active_jobs_mutex);
+
+    for (int i = 0; i < MAX_JOBS; i++)
+    {
+        if (active_jobs[i].active && active_jobs[i].job_id == job_id)
+        {
+            pthread_mutex_unlock(&active_jobs_mutex);
+            errno = EEXIST;
+            return -1;
+        }
+
+        if (!active_jobs[i].active && free_slot == -1)
+        {
+            free_slot = i;
+        }
+    }
+
+    if (free_slot == -1)
+    {
+        pthread_mutex_unlock(&active_jobs_mutex);
+        errno = ENOSPC;
+        return -1;
+    }
+
+    active_jobs[free_slot].job_id = job_id;
+    active_jobs[free_slot].cancel_requested = 0;
+    active_jobs[free_slot].active = 1;
+
+    pthread_mutex_unlock(&active_jobs_mutex);
+    return 0;
+}
+
+/* Check whether another thread requested cancellation. */
+static int cancellation_requested(int job_id)
+{
+    int requested = 0;
+
+    pthread_mutex_lock(&active_jobs_mutex);
+
+    for (int i = 0; i < MAX_JOBS; i++)
+    {
+        if (active_jobs[i].active && active_jobs[i].job_id == job_id)
+        {
+            requested = active_jobs[i].cancel_requested;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&active_jobs_mutex);
+    return requested;
+}
+
+/* Remove a job from the registry and return its final cancellation state. */
+static int unregister_active_job(int job_id)
+{
+    int requested = 0;
+
+    pthread_mutex_lock(&active_jobs_mutex);
+
+    for (int i = 0; i < MAX_JOBS; i++)
+    {
+        if (active_jobs[i].active && active_jobs[i].job_id == job_id)
+        {
+            requested = active_jobs[i].cancel_requested;
+            active_jobs[i].active = 0;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&active_jobs_mutex);
+    return requested;
+}
+
+int worker_cancel_job(int job_id)
+{
+    pthread_mutex_lock(&active_jobs_mutex);
+
+    for (int i = 0; i < MAX_JOBS; i++)
+    {
+        if (active_jobs[i].active && active_jobs[i].job_id == job_id)
+        {
+            active_jobs[i].cancel_requested = 1;
+            pthread_mutex_unlock(&active_jobs_mutex);
+            return 0;
+        }
+    }
+
+    pthread_mutex_unlock(&active_jobs_mutex);
+    errno = ESRCH;
+    return -1;
+}
 
 /* Report a child setup or execution failure to the parent. */
 static void report_child_failure(
@@ -394,6 +502,11 @@ static void update_resource_usage(pid_t pid,
 /* Set a human-readable explanation of how the job ended. */
 static void diagnose_execution_result(worker_exec_result_t *result)
 {
+    if (result->cancelled)
+    {
+        snprintf(result->failure_reason, sizeof(result->failure_reason), "Job cancelled");
+        return;
+    }
     if (result->memory_limit_exceeded)
     {
         snprintf(result->failure_reason, sizeof(result->failure_reason), "Memory limit exceeded");
@@ -595,10 +708,20 @@ int worker_execute_job_with_callback(
         return -1;
     }
 
+    if (register_active_job(job->id) != 0)
+    {
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        close(output_fd);
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
     pid = fork();
 
     if (pid < 0)
     {
+        unregister_active_job(job->id);
         close(error_pipe[0]);
         close(error_pipe[1]);
         close(output_fd);
@@ -690,6 +813,7 @@ int worker_execute_job_with_callback(
 
     if (child_failure_status < 0)
     {
+        unregister_active_job(job->id);
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
 
@@ -705,6 +829,7 @@ int worker_execute_job_with_callback(
     /* The parent also establishes the process group to reduce fork races. */
     if (setpgid(pid, pid) != 0 && errno != EACCES && errno != ESRCH)
     {
+        unregister_active_job(job->id);
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
         close(output_fd);
@@ -723,6 +848,26 @@ int worker_execute_job_with_callback(
      */
     while (!child_finished)
     {
+        if (cancellation_requested(job->id))
+        {
+            kill(-pid, SIGKILL);
+
+            while (waitpid(pid, &status, 0) < 0)
+            {
+                if (errno != EINTR)
+                {
+                    unregister_active_job(job->id);
+                    close(output_fd);
+                    cleanup_job_directory(job_directory, output_path);
+                    return -1;
+                }
+            }
+
+            child_finished = 1;
+            result->cancelled = 1;
+            break;
+        }
+
         if (poll(NULL, 0, 50) < 0 && errno != EINTR)
         {
             kill(-pid, SIGKILL);
@@ -732,6 +877,7 @@ int worker_execute_job_with_callback(
                 waitpid(pid, &status, 0);
             }
 
+            unregister_active_job(job->id);
             close(output_fd);
             cleanup_job_directory(job_directory, output_path);
             return -1;
@@ -752,6 +898,7 @@ int worker_execute_job_with_callback(
                 waitpid(pid, &status, 0);
             }
 
+            unregister_active_job(job->id);
             close(output_fd);
             cleanup_job_directory(job_directory, output_path);
             return -1;
@@ -780,6 +927,7 @@ int worker_execute_job_with_callback(
             else if (wait_result < 0 && errno != EINTR)
             {
                 kill(-pid, SIGKILL);
+                unregister_active_job(job->id);
                 close(output_fd);
                 cleanup_job_directory(job_directory, output_path);
                 return -1;
@@ -809,6 +957,7 @@ int worker_execute_job_with_callback(
                         {
                             if (errno != EINTR)
                             {
+                                unregister_active_job(job->id);
                                 close(output_fd);
                                 cleanup_job_directory(job_directory, output_path);
                                 return -1;
@@ -844,6 +993,7 @@ int worker_execute_job_with_callback(
                     waitpid(pid, &status, 0);
                 }
 
+                unregister_active_job(job->id);
                 close(output_fd);
                 cleanup_job_directory(job_directory, output_path);
                 return -1;
@@ -861,6 +1011,7 @@ int worker_execute_job_with_callback(
                     {
                         if (errno != EINTR)
                         {
+                            unregister_active_job(job->id);
                             close(output_fd);
                             cleanup_job_directory(job_directory, output_path);
                             return -1;
@@ -872,6 +1023,8 @@ int worker_execute_job_with_callback(
             }
         }
     }
+
+    unregister_active_job(job->id);
 
     /* Collect any output written just before the process group exited. */
     if (read_new_output(

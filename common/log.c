@@ -1,12 +1,22 @@
 #include "log.h"
+#include <string.h>
 
 void log_line(const char *fmt, ...) {
+    char line[4096];
     time_t now = time(NULL);
-    struct tm tm; localtime_r(&now, &tm);
-    printf("[%02d:%02d:%02d] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
-    va_list ap; va_start(ap, fmt);
-    vprintf(fmt, ap);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    size_t n = strftime(line, sizeof(line), "[%H:%M:%S] ", &tm);
+
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + n, sizeof(line) - n - 1, fmt, ap);
     va_end(ap);
-    putchar('\n');
+    n = strlen(line);
+    line[n++] = '\n';
+    
+    flockfile(stdout);
+    fwrite(line, 1, n, stdout);
     fflush(stdout);
+    funlockfile(stdout);
 }

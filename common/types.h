@@ -14,6 +14,7 @@
 #define MAX_CACHED       64
 #define MAX_ATTEMPTS     3
 #define OUTPUT_BUF_SIZE  (64 * 1024)
+#define MAX_CRONS        256
 
 typedef enum {
     JOB_QUEUED, JOB_WAITING, JOB_RUNNING, JOB_COMPLETED,
@@ -46,6 +47,17 @@ typedef struct {
     time_t      submit_time, start_time;
     char       *out_buf;
     size_t      out_len;
+
+    time_t      queued_time;
+    int         holding;
+    int         kill_pending;
+    int         hold_for_job;
+    int         quota_logged_for;
+    int         tel_ram_mb;
+    long        tel_page_faults;
+    long        tel_cpu_ms;
+    int         peak_ram_mb;
+    char        reason[128];
 } job_t;
 
 typedef struct {
@@ -58,9 +70,19 @@ typedef struct {
     double         cpu_load;
     int            njobs;
     time_t         last_heartbeat;
+    double         last_seen;
     int            missed_heartbeats;
     char           cached[MAX_CACHED][HASH_LEN];
     int            ncached;
 } worker_t;
+
+typedef struct {
+    int    id;
+    int    every_s;
+    int    runs;
+    int    cancelled;
+    time_t next_run;
+    job_t  tmpl;
+} cron_t;
 
 #endif

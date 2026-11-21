@@ -18,6 +18,7 @@ typedef struct
     int term_signal;
     int timed_out;
     int memory_limit_exceeded;
+    int cancelled;
 
     uint64_t current_memory_usage_mb;
     uint64_t peak_memory_usage_mb;
@@ -45,5 +46,11 @@ int worker_execute_job_with_callback(
     worker_exec_result_t *result,
     worker_output_callback_t callback,
     void *context);
+
+/*
+ * Request cancellation of a currently executing job.
+ * Returns 0 if cancellation was requested, -1 if the job is not active.
+ */
+int worker_cancel_job(int job_id);
 
 #endif
