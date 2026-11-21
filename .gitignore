@@ -1,4 +1,5 @@
 *.o
+*.d
 bin/
 .DS_Store
 *.dSYM/

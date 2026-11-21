@@ -1,6 +1,6 @@
 CC      ?= cc
 CFLAGS  ?= -Wall -Wextra -std=c11 -g
-CFLAGS  += -pthread -Icommon
+CFLAGS  += -pthread -Icommon -MMD -MP
 LDFLAGS += -pthread
 
 UNAME_S := $(shell uname -s)
@@ -49,4 +49,6 @@ client_bin: $(patsubst %.c,%.o,$(wildcard client/*.c)) $(COMMON_OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -rf bin */*.o
+	rm -rf bin */*.o */*.d
+
+-include $(wildcard */*.d)
