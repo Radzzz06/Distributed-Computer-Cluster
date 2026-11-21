@@ -1,4 +1,3 @@
-
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
@@ -7,7 +6,10 @@
 #include <limits.h>
 #include <errno.h>
 #include <arpa/inet.h>
+
 #include "resources.h"
+#include "discovery.h"
+#include "protocol.h"
 
 int main(int argc, char *argv[])
 {
@@ -19,7 +21,6 @@ int main(int argc, char *argv[])
 
     struct in_addr scheduler_address;
 
-    // Check that the supplied scheduler address is a valid IPv4 address.
     if (inet_pton(AF_INET, argv[1], &scheduler_address) != 1)
     {
         fprintf(stderr, "Error: Invalid scheduler IP address.\n");
@@ -30,7 +31,6 @@ int main(int argc, char *argv[])
     errno = 0;
     long port = strtol(argv[2], &end, 10);
 
-    // Reject invalid numbers and ports outside the TCP port range.
     if (errno != 0 || *argv[2] == '\0' || *end != '\0' ||
         port < 1 || port > 65535)
     {
@@ -38,9 +38,26 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    char scheduler_ip[INET_ADDRSTRLEN];
+    int scheduler_port = (int)port;
+
+    printf("Searching for Scheduler...\n");
+
+    if (discovery_find(
+            scheduler_ip,
+            sizeof(scheduler_ip),
+            &scheduler_port,
+            DISCOVERY_PORT,
+            argv[1],
+            (int)port
+        ) != 0)
+    {
+        fprintf(stderr, "Error: Could not find Scheduler.\n");
+        return EXIT_FAILURE;
+    }
+
     worker_resources_t resources;
 
-    /* Resource detection must succeed before the Worker can register. */
     if (worker_get_resources(&resources) != 0)
     {
         perror("Error: Could not detect system resources");
@@ -48,22 +65,20 @@ int main(int argc, char *argv[])
     }
 
     printf("Worker starting...\n");
-    printf("Scheduler IP: %s\n", argv[1]);
-    printf("Scheduler port: %ld\n", port);
+    printf("Scheduler IP: %s\n", scheduler_ip);
+    printf("Scheduler port: %d\n", scheduler_port);
+
     printf("Available CPU cores: %d\n", resources.total_cores);
     printf("Total RAM: %llu MB\n", (unsigned long long)resources.total_ram_mb);
     printf("Available RAM: %llu MB\n", (unsigned long long)resources.available_ram_mb);
 
     printf("1-minute load average: %.2f\n", resources.load_avg_1min);
-
     printf("5-minute load average: %.2f\n", resources.load_avg_5min);
-
     printf("15-minute load average: %.2f\n", resources.load_avg_15min);
 
     printf("Normalized 1-minute load: %.2f\n", resources.normalized_load_1min);
-
     printf("Normalized 5-minute load: %.2f\n", resources.normalized_load_5min);
-
     printf("Normalized 15-minute load: %.2f\n", resources.normalized_load_15min);
+
     return EXIT_SUCCESS;
 }
