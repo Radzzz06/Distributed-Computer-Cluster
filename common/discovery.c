@@ -22,27 +22,13 @@ static void send_to(int fd, const char *ip, int discovery_port)
     destination.sin_port = htons(discovery_port);
     inet_pton(AF_INET, ip, &destination.sin_addr);  
 
-    if (sendto(
-            fd,
-            DISCOVERY_REQ,
-            strlen(DISCOVERY_REQ),
-            0,
-            (struct sockaddr *)&destination,
-            sizeof(destination)
-        ) < 0)
+    if (sendto( fd, DISCOVERY_REQ, strlen(DISCOVERY_REQ), 0, (struct sockaddr *)&destination, sizeof(destination) ) < 0)
     {
         log_line("discovery: send to %s failed: %s", ip, strerror(errno));
     }
 }
 
-int discovery_find(
-    char *ip,
-    size_t ip_size,
-    int *port,
-    int discovery_port,
-    const char *fallback_ip,
-    int fallback_port
-)
+int discovery_find( char *ip, size_t ip_size, int *port, int discovery_port, const char *fallback_ip, int fallback_port)
 {
     int fd;
     int retries;
@@ -74,13 +60,7 @@ int discovery_find(
         goto fallback;
     }
 
-    if (setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_BROADCAST,
-            &broadcast,
-            sizeof(broadcast)
-        ) < 0)
+    if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast) ) < 0)
     {
         close(fd);
         goto fallback;
@@ -122,14 +102,7 @@ int discovery_find(
                 break;
             }
 
-            ssize_t received = recvfrom(
-                fd,
-                reply,
-                sizeof(reply) - 1,
-                0,
-                (struct sockaddr *)&sender,
-                &sender_len
-            );
+            ssize_t received = recvfrom( fd, reply, sizeof(reply) - 1, 0, (struct sockaddr *)&sender, &sender_len);
 
             if (received < 0)
             {
@@ -145,24 +118,19 @@ int discovery_find(
 
             int tcp_port = 0;
 
-            if (sscanf(reply, DISCOVERY_REPLY_FORMAT, &tcp_port) != 1 ||
-                tcp_port <= 0 || tcp_port > 65535)
+            if (sscanf(reply, DISCOVERY_REPLY_FORMAT, &tcp_port) != 1 || tcp_port <= 0 || tcp_port > 65535)
             {
                 continue;
             }
 
-            if (inet_ntop(
-                    AF_INET,
-                    &sender.sin_addr,
-                    ip,
-                    ip_size
-                ) == NULL)
+            if (inet_ntop( AF_INET, &sender.sin_addr, ip, ip_size ) == NULL)
             {
                 continue;
             }
 
             *port = tcp_port;
 
+            log_line("discovery: scheduler found at %s:%d", ip, tcp_port);
             close(fd);
             return 0;
         }
@@ -172,9 +140,7 @@ int discovery_find(
 
 fallback:
 
-    if (fallback_ip != NULL &&
-        fallback_ip[0] != '\0' &&
-        fallback_port > 0)
+    if (fallback_ip != NULL && fallback_ip[0] != '\0' && fallback_port > 0)
     {
         if (strlen(fallback_ip) >= ip_size)
         {
@@ -184,9 +150,11 @@ fallback:
         strcpy(ip, fallback_ip);
         *port = fallback_port;
 
+        log_line("discovery: No discovery reply, using fallback %s:%d", ip, fallback_port);
         return 0;
     }
 
+    log_line("discovery: no reply and no fallback address given");
     return -1;
 }
 
@@ -221,14 +189,7 @@ static void *discovery_server_thread(void *arg)
         struct sockaddr_in client;
         socklen_t client_len = sizeof(client);
 
-        ssize_t received = recvfrom(
-            args.fd,
-            request,
-            sizeof(request) - 1,
-            0,
-            (struct sockaddr *)&client,
-            &client_len
-        );
+        ssize_t received = recvfrom( args.fd, request, sizeof(request) - 1, 0, (struct sockaddr *)&client, &client_len);
 
         if (received < 0)
         {
@@ -253,14 +214,7 @@ static void *discovery_server_thread(void *arg)
             continue;
         }
 
-        if (sendto(
-                args.fd,
-                reply,
-                (size_t)reply_len,
-                0,
-                (struct sockaddr *)&client,
-                client_len
-            ) < 0)
+        if (sendto (args.fd, reply, (size_t)reply_len, 0, (struct sockaddr *)&client, client_len) < 0)
         {
             log_line("discovery: reply to %s failed: %s",client_ip, strerror(errno));
         }
@@ -292,6 +246,13 @@ int discovery_serve(int discovery_port, int tcp_port)
         log_line("discovery: socket failed: %s", strerror(errno));
         return -1;
     }
+
+    // Allow restarting the scheduler right away
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    #ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+    #endif
 
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
