@@ -7,11 +7,16 @@
 #include <limits.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include "resources.h"
 #include "discovery.h"
 #include "protocol.h"
 #include "log.h"
+#include "net.h"
+#include "sched_link.h"
 
 typedef struct
 {
@@ -167,14 +172,14 @@ static int clamp_capacity(worker_args_t *args)
 
     if (worker_get_resources(&resources) != 0)
     {
-        log_line("[WORKER] Warning: could not detect system resources, "
+        wlog("Warning: could not detect system resources, "
                  "using the values given.");
         return 0;
     }
 
     if (args->cores > resources.total_cores)
     {
-        log_line("[WORKER] Warning: -cores %d is more than this machine has; "
+        wlog("Warning: -cores %d is more than this machine has; "
                  "clamping to %d.",
                  args->cores, resources.total_cores);
         args->cores = resources.total_cores;
@@ -182,13 +187,175 @@ static int clamp_capacity(worker_args_t *args)
 
     if ((uint64_t)args->ram_mb > resources.total_ram_mb)
     {
-        log_line("[WORKER] Warning: -ram %d MB is more than this machine has; "
+        wlog("Warning: -ram %d MB is more than this machine has; "
                  "clamping to %llu MB.",
                  args->ram_mb, (unsigned long long)resources.total_ram_mb);
         args->ram_mb = (int)resources.total_ram_mb;
     }
 
     return 0;
+}
+
+/*
+ * Find the scheduler: UDP discovery first, the command-line address only
+ * after every discovery retry has failed.
+ */
+static int find_scheduler(const worker_args_t *args, char *ip, size_t ip_size,
+                          int *port)
+{
+    wlog("Looking for scheduler via UDP discovery (port %d)...",
+         args->discovery_port);
+
+    if (discovery_find(ip, ip_size, port, args->discovery_port, NULL, 0) == 0)
+    {
+        wlog("Scheduler found at %s:%d.", ip, *port);
+        return 0;
+    }
+
+    if (!args->has_fallback)
+    {
+        wlog("No discovery reply and no fallback address given.");
+        return -1;
+    }
+
+    if (strlen(args->fallback_ip) >= ip_size)
+    {
+        return -1;
+    }
+
+    strcpy(ip, args->fallback_ip);
+    *port = args->fallback_port;
+    wlog("No discovery reply, using fallback %s:%d", ip, *port);
+    return 0;
+}
+
+/* Send MSG_REGISTER and wait for the worker ID. */
+static int register_with_scheduler(int fd, const worker_args_t *args)
+{
+    register_msg_t request;
+    uint8_t type;
+    void *payload = NULL;
+    uint32_t length = 0;
+    struct timeval timeout = {10, 0};
+    struct timeval no_timeout = {0, 0};
+
+    memset(&request, 0, sizeof(request));
+    request.cores = (uint32_t)args->cores;
+    request.ram_mb = (uint32_t)args->ram_mb;
+    request.gpus = (uint32_t)args->gpus;
+
+    if (sched_link_send(MSG_REGISTER, &request, sizeof(request)) != 0)
+    {
+        wlog("Could not send registration: %s", strerror(errno));
+        return -1;
+    }
+
+    /* Do not hang forever if the other side never answers. */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+    if (msg_recv(fd, &type, &payload, &length) != 0)
+    {
+        wlog("No registration reply from scheduler.");
+        return -1;
+    }
+
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+
+    if (type == MSG_ERROR)
+    {
+        wlog("Scheduler refused registration: %.*s", (int)length,
+             payload ? (char *)payload : "");
+        free(payload);
+        return -1;
+    }
+
+    if (type != MSG_REGISTER_OK || length < sizeof(register_ok_msg_t))
+    {
+        wlog("Unexpected reply to registration (type %d).", type);
+        free(payload);
+        return -1;
+    }
+
+    register_ok_msg_t reply;
+    memcpy(&reply, payload, sizeof(reply));
+    free(payload);
+
+    if (reply.worker_id == 0)
+    {
+        wlog("Scheduler sent an invalid worker ID.");
+        return -1;
+    }
+
+    sched_link_set_worker_id((int)reply.worker_id);
+    wlog("Registered successfully. ID: %u. Capacity: %d Cores, %dMB RAM, %d GPU.",
+         reply.worker_id, args->cores, args->ram_mb, args->gpus);
+    return 0;
+}
+
+/* Discover, connect and register. Returns 0 once registered. */
+static int connect_and_register(const worker_args_t *args)
+{
+    char ip[256];
+    int port = 0;
+    int fd;
+
+    if (find_scheduler(args, ip, sizeof(ip), &port) != 0)
+    {
+        return -1;
+    }
+
+    wlog("Connecting to scheduler at %s:%d...", ip, port);
+
+    fd = net_connect(ip, port);
+    if (fd < 0)
+    {
+        wlog("Could not connect to %s:%d.", ip, port);
+        return -1;
+    }
+
+    sched_link_attach(fd);
+
+    if (register_with_scheduler(fd, args) != 0)
+    {
+        sched_link_detach();
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Read and handle scheduler messages until the connection drops. */
+static void serve_scheduler(void)
+{
+    int fd = sched_link_fd();
+
+    while (1)
+    {
+        uint8_t type;
+        void *payload = NULL;
+        uint32_t length = 0;
+
+        if (msg_recv(fd, &type, &payload, &length) != 0)
+        {
+            wlog("Lost connection to scheduler.");
+            return;
+        }
+
+        switch (type)
+        {
+        case MSG_ERROR:
+            wlog("Scheduler error: %.*s", (int)length,
+                 payload ? (char *)payload : "");
+            break;
+
+        default:
+            wlog("Ignoring unexpected message type %d (%u bytes).", type,
+                 length);
+            break;
+        }
+
+        free(payload);
+    }
 }
 
 int main(int argc, char *argv[])
@@ -201,25 +368,19 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* A closed socket must give an error from send(), not kill the worker. */
+    signal(SIGPIPE, SIG_IGN);
+
     clamp_capacity(&args);
 
-    char scheduler_ip[INET_ADDRSTRLEN];
-    int scheduler_port = args.fallback_port;
-
-    if (discovery_find(
-            scheduler_ip,
-            sizeof(scheduler_ip),
-            &scheduler_port,
-            args.discovery_port,
-            args.has_fallback ? args.fallback_ip : NULL,
-            args.fallback_port) != 0)
+    if (connect_and_register(&args) != 0)
     {
         fprintf(stderr, "Error: Could not find Scheduler.\n");
         return EXIT_FAILURE;
     }
 
-    log_line("[WORKER] Scheduler at %s:%d. Capacity: %d cores, %d MB RAM, %d GPU.",
-             scheduler_ip, scheduler_port, args.cores, args.ram_mb, args.gpus);
+    serve_scheduler();
+    sched_link_detach();
 
     return EXIT_SUCCESS;
 }
