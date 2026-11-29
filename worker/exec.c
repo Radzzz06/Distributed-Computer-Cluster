@@ -505,77 +505,98 @@ static void update_resource_usage(pid_t pid,
     }
 }
 
-/* Set a human-readable explanation of how the job ended. */
-static void diagnose_execution_result(worker_exec_result_t *result)
+/* Plain-words name for the signals jobs usually die from. */
+static const char *signal_description(int signal_number)
 {
+    switch (signal_number)
+    {
+    case SIGSEGV:
+        return "SIGSEGV - Segmentation Fault";
+
+    case SIGFPE:
+        return "SIGFPE - Floating Point Exception";
+
+    case SIGABRT:
+        return "SIGABRT - Aborted";
+
+    case SIGILL:
+        return "SIGILL - Illegal Instruction";
+
+    case SIGBUS:
+        return "SIGBUS - Bus Error";
+
+    case SIGKILL:
+        return "SIGKILL - Killed";
+
+    case SIGTERM:
+        return "SIGTERM - Terminated";
+
+    case SIGINT:
+        return "SIGINT - Interrupted";
+
+    case SIGPIPE:
+        return "SIGPIPE - Broken Pipe";
+
+    case SIGXCPU:
+        return "SIGXCPU - CPU Time Limit Exceeded";
+
+    default:
+        return "unknown signal";
+    }
+}
+
+/* Set a human-readable explanation of how the job ended. */
+static void diagnose_execution_result(const job_t *job,
+                                      worker_exec_result_t *result)
+{
+    char *reason = result->failure_reason;
+    size_t size = sizeof(result->failure_reason);
+
     if (result->cancelled)
     {
-        snprintf(result->failure_reason, sizeof(result->failure_reason), "Job cancelled");
+        snprintf(reason, size, "Job cancelled");
         return;
     }
+
     if (result->memory_limit_exceeded)
     {
-        snprintf(result->failure_reason, sizeof(result->failure_reason), "Memory limit exceeded");
+        snprintf(reason, size, "Memory limit exceeded (%dMB limit)",
+                 job->ram_mb);
         return;
     }
 
+    /* SIGXCPU from RLIMIT_CPU is reported like the wall-clock timeout. */
     if (result->timed_out)
     {
-        if (result->term_signal == SIGXCPU)
-        {
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "CPU-time limit exceeded");
-        }
-        else
-        {
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Wall-clock timeout exceeded");
-        }
-
+        snprintf(reason, size, "Wall-clock timeout exceeded (%ds limit)",
+                 job->timeout_s);
         return;
     }
 
     if (result->term_signal != 0)
     {
-        switch (result->term_signal)
-        {
-        case SIGSEGV:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: segmentation fault");
-            break;
-
-        case SIGABRT:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: abort signal");
-            break;
-
-        case SIGFPE:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: arithmetic exception");
-            break;
-
-        case SIGILL:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated: illegal instruction");
-            break;
-
-        case SIGKILL:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by SIGKILL");
-            break;
-
-        case SIGTERM:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by SIGTERM");
-            break;
-
-        default:
-            snprintf(result->failure_reason, sizeof(result->failure_reason), "Process terminated by signal %d", result->term_signal);
-            break;
-        }
-
+        snprintf(reason, size, "Terminated by signal %d (%s)",
+                 result->term_signal,
+                 signal_description(result->term_signal));
         return;
     }
 
     if (result->exit_code == 0)
     {
-        snprintf(result->failure_reason, sizeof(result->failure_reason), "Completed successfully");
+        snprintf(reason, size, "Completed successfully");
+    }
+    else if (result->exit_code == 127)
+    {
+        snprintf(reason, size, "Exited with code 127 (command not found)");
+    }
+    else if (result->exit_code == 126)
+    {
+        snprintf(reason, size,
+                 "Exited with code 126 (command could not be executed)");
     }
     else
     {
-        snprintf(result->failure_reason, sizeof(result->failure_reason), "Process exited with status %d", result->exit_code);
+        snprintf(reason, size, "Exited with code %d", result->exit_code);
     }
 }
 
@@ -1059,7 +1080,23 @@ int worker_execute_job_with_callback(
         result->term_signal = WTERMSIG(status);
     }
 
-    if (child_failure_status == 1)
+    if (child_failure_status == 1 &&
+        child_failure.stage == CHILD_STAGE_EXECVP)
+    {
+        /* execvp() failed: the child exited with 127. */
+        if (child_failure.error_number == ENOENT)
+        {
+            snprintf(result->failure_reason, sizeof(result->failure_reason),
+                     "Exited with code 127 (command not found)");
+        }
+        else
+        {
+            snprintf(result->failure_reason, sizeof(result->failure_reason),
+                     "Exited with code 127 (could not execute: %s)",
+                     strerror(child_failure.error_number));
+        }
+    }
+    else if (child_failure_status == 1)
     {
         snprintf(
             result->failure_reason,
@@ -1070,7 +1107,7 @@ int worker_execute_job_with_callback(
     }
     else
     {
-        diagnose_execution_result(result);
+        diagnose_execution_result(job, result);
     }
 
     cleanup_job_directory(job_directory, output_path);
