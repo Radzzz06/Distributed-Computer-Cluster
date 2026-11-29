@@ -29,15 +29,14 @@ static void release_preempt_hold(int job_id)
 // Asks the worker to kill a running job
 static void send_kill(const job_t *job)
 {
-    worker_t *w = workers_find(job->worker_id);
+    worker_t *w = worker_find(job->worker_id);
     if (w == NULL || w->state == WORKER_DEAD) 
     {
         return; // worker is gone, nothing to kill
     }
 
-    char msg[32];
-    snprintf(msg, sizeof(msg), "%d %d", job->id, KILL_CANCEL);
-    msg_send(w->fd, MSG_KILL, msg, (uint32_t)strlen(msg) + 1);
+    // Goes through the worker's queued connection, the socket is non-blocking
+    workers_send_text(w, MSG_KILL, "%d %d", job->id, KILL_CANCEL);
 }
 
 int cancel_job(int job_id, const char *by_user, char *reply, size_t reply_size)
