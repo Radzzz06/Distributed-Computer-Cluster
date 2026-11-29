@@ -47,6 +47,8 @@ int conn_send(conn_t *c, uint8_t type, const void *payload, uint32_t plen);
 int conn_send_text(conn_t *c, uint8_t type, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
+conn_t *conn_by_fd(int fd);
+
 void conn_close(conn_t *c);
 void conn_reap(void);
 
