@@ -16,6 +16,7 @@
 #include "protocol.h"
 #include "log.h"
 #include "net.h"
+#include "runner.h"
 #include "sched_link.h"
 #include "telemetry.h"
 
@@ -344,6 +345,10 @@ static void serve_scheduler(void)
 
         switch (type)
         {
+        case MSG_JOB_ASSIGN:
+            runner_handle_assign(payload ? (char *)payload : "", length);
+            break;
+
         case MSG_ERROR:
             wlog("Scheduler error: %.*s", (int)length,
                  payload ? (char *)payload : "");
@@ -373,6 +378,12 @@ int main(int argc, char *argv[])
     signal(SIGPIPE, SIG_IGN);
 
     clamp_capacity(&args);
+
+    if (geteuid() != 0)
+    {
+        wlog("Warning: not running as root. Jobs will run without "
+             "privilege dropping (no chown, no switch to nobody).");
+    }
 
     if (connect_and_register(&args) != 0)
     {

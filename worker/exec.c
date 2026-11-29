@@ -404,9 +404,15 @@ static int apply_job_limits(const job_t *job, int drop_privileges)
         limit.rlim_cur = (rlim_t)job->ram_mb * 1024 * 1024;
         limit.rlim_max = limit.rlim_cur;
 
+        /*
+         * macOS rejects RLIMIT_AS with EINVAL (and would not enforce it
+         * anyway), so there the parent watches resident memory instead.
+         */
         if (setrlimit(RLIMIT_AS, &limit) != 0)
         {
+#ifndef __APPLE__
             return -1;
+#endif
         }
     }
 #endif
@@ -947,8 +953,8 @@ int worker_execute_job_with_callback(
 
 #ifdef __APPLE__
                     if (job->ram_mb > 0 &&
-                        process_usage.memory_usage_bytes >
-                            (uint64_t)job->ram_mb * 1024ULL * 1024ULL)
+                        process_usage.memory_usage_mb >
+                            (uint64_t)job->ram_mb)
                     {
                         result->memory_limit_exceeded = 1;
                         kill(-pid, SIGKILL);
