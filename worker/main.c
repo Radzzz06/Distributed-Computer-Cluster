@@ -17,6 +17,7 @@
 #include "log.h"
 #include "net.h"
 #include "sched_link.h"
+#include "telemetry.h"
 
 typedef struct
 {
@@ -378,6 +379,14 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Error: Could not find Scheduler.\n");
         return EXIT_FAILURE;
     }
+
+    if (telemetry_start_heartbeats() != 0)
+    {
+        fprintf(stderr, "Error: could not start the heartbeat thread.\n");
+        return EXIT_FAILURE;
+    }
+
+    wlog("Heartbeat active. Waiting for jobs...");
 
     serve_scheduler();
     sched_link_detach();
