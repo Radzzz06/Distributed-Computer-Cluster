@@ -16,6 +16,10 @@ extern worker_t workers[MAX_WORKERS];
 worker_t   *worker_find(int id);
 const char *worker_state_name(worker_state_t s);
 
+int workers_send(worker_t *w, uint8_t type, const void *payload, uint32_t len);
+int workers_send_text(worker_t *w, uint8_t type, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
 void workers_register(conn_t *c, const register_msg_t *m);
 void workers_handle_msg(conn_t *c, uint8_t type, char *text, uint32_t len);
 void workers_conn_closed(conn_t *c);
