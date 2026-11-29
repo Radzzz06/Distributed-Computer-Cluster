@@ -50,6 +50,8 @@ typedef struct {
     uint32_t worker_id;
 } register_ok_msg_t;
 
+// format: <1 byte for type> <4 bytes for length> <payload?
+
 typedef enum {
     // worker -> scheduler
     MSG_REGISTER = 1, // register_msg_t (12 bytes) - in host byte order

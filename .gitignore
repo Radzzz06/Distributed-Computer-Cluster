@@ -4,3 +4,4 @@ bin/
 .DS_Store
 *.dSYM/
 output.log
+.clangd
