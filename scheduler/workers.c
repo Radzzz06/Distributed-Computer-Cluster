@@ -96,6 +96,10 @@ static void handle_heartbeat(worker_t *w, char *text){
     w->last_heartbeat = time(NULL);
     w->last_seen = mono_now();
     w->missed_heartbeats = 0;
+    if (w->state == WORKER_SUSPECTED) {
+        w->state = WORKER_ALIVE;
+        log_line("[SCHEDULER] Worker %d SUSPECTED -> ALIVE (heartbeat received)", w->id);
+    }
 
     char *save = NULL;
     for (char *line = strtok_r(text, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
@@ -103,8 +107,7 @@ static void handle_heartbeat(worker_t *w, char *text){
         long faults, cpu_ms;
         if (sscanf(line, "HB %d %d", &load, &count) == 2) {
             w->cpu_load = load;
-        } 
-        else if (sscanf(line, "T %d %d %ld %ld", &id, &ram, &faults, &cpu_ms) == 4) {
+        } else if (sscanf(line, "T %d %d %ld %ld", &id, &ram, &faults, &cpu_ms) == 4) {
             job_t *job = jobs_find(id);
             if (job == NULL || job->worker_id != w->id || job->state != JOB_RUNNING) continue;
             job->tel_ram_mb = ram;
@@ -166,7 +169,7 @@ static void handle_done(worker_t *w, char *text){
         job->kill_pending = 0;
         log_line("[SCHEDULER] Job %d kill confirmed by Worker %d", id, w->id);
     } else if (strcmp(result, JOB_RESULT_OK) == 0) {
-        finish_job(job, JOB_COMPLETED, "exit code 0");
+        finish_job(job, JOB_COMPLETED, "");
     } else {
         finish_job(job, JOB_FAILED, diagnosis[0] ? diagnosis : "unknown failure");
     }
@@ -183,6 +186,12 @@ void workers_handle_msg(conn_t *c, uint8_t type, char *text, uint32_t len){
     case MSG_HEARTBEAT:  handle_heartbeat(w, text); break;
     case MSG_JOB_OUTPUT: handle_output(w, text, len); break;
     case MSG_JOB_DONE:   handle_done(w, text); break;
+    case MSG_DRAIN_NOTICE:
+        if (w->state != WORKER_DRAINING) {
+            log_line("[SCHEDULER] Worker %d %s -> DRAINING (drain started on the worker)", w->id, worker_state_name(w->state));
+            w->state = WORKER_DRAINING;
+        }
+        break;
     default:
         log_line("[SCHEDULER] Worker %d sent unhandled message type %d", w->id, type);
     }
@@ -191,11 +200,89 @@ void workers_handle_msg(conn_t *c, uint8_t type, char *text, uint32_t len){
 // socket closed, missed heartbeats decide if it is dead
 void workers_conn_closed(conn_t *c){
     worker_t *w = worker_find(c->worker_id);
-    if (w != NULL) w->fd = -1;
+    if (w == NULL) return;
+    w->fd = -1;
+
+    // a drained worker leaving is not a failure, its jobs are done
+    if (w->state == WORKER_DRAINING && w->njobs == 0) {
+        w->state = WORKER_DEAD;
+        log_line("[SCHEDULER] Worker %d DRAINING -> DEAD (drained and disconnected)", w->id);
+    }
+}
+
+// running -> lost -> queued, or FAILED_PERMANENT after MAX_ATTEMPTS
+static void rescue_job(job_t *job){
+    if (job->state == JOB_CANCELLED) {
+        job->kill_pending = 0;
+        return;
+    }
+    if (job->kill_pending == KILL_PREEMPT || job->kill_pending == KILL_MIGRATE) {
+        // it was being moved anyway, so this costs no attempt
+        job->kill_pending = 0;
+        job->state = JOB_QUEUED;
+        queue_push(job);
+        log_line("[SCHEDULER] Job %d RUNNING -> QUEUED (worker died during preempt/migrate)", job->id);
+        return;
+    }
+
+    job->state = JOB_LOST;
+    job->attempts++;
+    if (job->attempts >= MAX_ATTEMPTS) {
+        char why[64];
+        snprintf(why, sizeof(why), "worker died on all %d attempts", MAX_ATTEMPTS);
+        finish_job(job, JOB_FAILED_PERMANENT, why);
+        return;
+    }
+    job->state = JOB_QUEUED;
+    queue_push(job);
+    log_line("[SCHEDULER] Job %d RUNNING -> LOST -> QUEUED (attempt %d of %d lost)", job->id, job->attempts, MAX_ATTEMPTS);
+    events_job(job, "Job %d (attempt %d) moved back to QUEUED.", job->id, job->attempts);
+}
+
+// three missed heartbeats: rescue its jobs
+static void mark_dead(worker_t *w){
+    log_line("[SCHEDULER] Worker %d -> DEAD (%d missed heartbeats)", w->id, HEARTBEAT_MISSES_DEAD);
+    events_worker(w->id, "WARNING: Worker %d DEAD.", w->id);
+    w->state = WORKER_DEAD;
+
+    for (int i = 0; i < jobs_count(); i++) {
+        job_t *job = jobs_at(i);
+        int on_worker = job->worker_id == w->id &&
+                        (job->state == JOB_RUNNING || (job->state == JOB_CANCELLED && job->kill_pending));
+        if (on_worker) rescue_job(job);
+    }
+    w->njobs = 0;
+    w->free_cores = w->cores;
+    w->free_ram_mb = w->ram_mb;
+    w->free_gpus = w->gpus;
+
+    // if it is still connected (frozen laptop), make it re-register
+    conn_close(conn_by_fd(w->fd));
+    sched_request_pass();
 }
 
 // counts missed heartbeats, called every loop
-void workers_check_heartbeats(void){}
+void workers_check_heartbeats(void){
+    double now = mono_now();
+
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        worker_t *w = &workers[i];
+        if (w->id == 0 || w->state == WORKER_DEAD) continue;
+
+        // half a second of slack so a slightly late heartbeat is not a miss
+        int missed = (int)((now - w->last_seen - 0.5) / HEARTBEAT_INTERVAL_SEC);
+        if (missed <= w->missed_heartbeats) continue;
+        w->missed_heartbeats = missed;
+
+        if (missed >= HEARTBEAT_MISSES_DEAD) {
+            mark_dead(w);
+        } else if (w->state == WORKER_ALIVE) {
+            w->state = WORKER_SUSPECTED;
+            log_line("[SCHEDULER] Worker %d ALIVE -> SUSPECTED (missed heartbeat)", w->id);
+            events_worker(w->id, "WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
+        }
+    }
+}
 
 // cores of every worker that is not dead
 int workers_total_cores(void){
