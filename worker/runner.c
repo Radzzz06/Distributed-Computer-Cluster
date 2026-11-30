@@ -40,7 +40,10 @@ static int send_output(int job_id, const char *data, size_t length,
     return 0;
 }
 
-/* Send MSG_JOB_DONE: "<job_id> <result> <kill_reason>\n<diagnosis>". */
+/*
+ * Send MSG_JOB_DONE: "<job_id> <result> <kill_reason> <peak_ram_mb>\n<diagnosis>".
+ * The peak matters for short jobs that end before any heartbeat.
+ */
 static void send_done(const job_t *job, const worker_exec_result_t *result,
                       int exec_status)
 {
@@ -86,8 +89,15 @@ static void send_done(const job_t *job, const worker_exec_result_t *result,
         wlog("[ERROR] Job %d Failed. Diagnosis: %s.", job->id, diagnosis);
     }
 
-    sched_link_send_text(MSG_JOB_DONE, "%d %s %d\n%s", job->id, outcome,
-                         kill_reason, diagnosis);
+    unsigned long long peak_mb = 0;
+
+    if (result != NULL)
+    {
+        peak_mb = (unsigned long long)result->peak_memory_usage_mb;
+    }
+
+    sched_link_send_text(MSG_JOB_DONE, "%d %s %d %llu\n%s", job->id, outcome,
+                         kill_reason, peak_mb, diagnosis);
 }
 
 static void *job_thread(void *arg)

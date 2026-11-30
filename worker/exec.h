@@ -47,6 +47,21 @@ int worker_execute_job_with_callback(
     worker_output_callback_t callback,
     void *context);
 
+/* Latest resource sample of one running job (for heartbeats). */
+typedef struct
+{
+    int job_id;
+    uint64_t memory_mb;
+    uint64_t page_faults;
+    uint64_t cpu_ms;
+} worker_job_usage_t;
+
+/*
+ * Copy the telemetry of up to max running jobs into list.
+ * Returns how many jobs were copied.
+ */
+int worker_list_job_usage(worker_job_usage_t *list, int max);
+
 /*
  * Request cancellation of a currently executing job.
  * Returns 0 if cancellation was requested, -1 if the job is not active.

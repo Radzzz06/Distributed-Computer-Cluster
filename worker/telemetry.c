@@ -10,7 +10,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "exec.h"
 #include "protocol.h"
+#include "runner.h"
 #include "sched_link.h"
 
 int telemetry_cpu_load(void)
@@ -41,23 +43,46 @@ int telemetry_cpu_load(void)
 
 size_t telemetry_build_heartbeat(char *buffer, size_t size)
 {
-    int length;
+    worker_job_usage_t jobs[256];
+    int count;
+    size_t length;
+    int written;
 
     if (buffer == NULL || size == 0)
     {
         return 0;
     }
 
-    /* Per-job telemetry lines are added once the worker runs jobs. */
-    length = snprintf(buffer, size, "HB %d %d\n", telemetry_cpu_load(), 0);
+    written = snprintf(buffer, size, "HB %d %d\n", telemetry_cpu_load(),
+                       runner_active_count());
 
-    if (length < 0)
+    if (written < 0 || (size_t)written >= size)
     {
         buffer[0] = '\0';
         return 0;
     }
 
-    return (size_t)length < size ? (size_t)length : size - 1;
+    length = (size_t)written;
+    count = worker_list_job_usage(jobs, 256);
+
+    /* One line per running job: T <job_id> <ram_mb> <page_faults> <cpu_ms> */
+    for (int i = 0; i < count; i++)
+    {
+        written = snprintf(buffer + length, size - length,
+                           "T %d %llu %llu %llu\n", jobs[i].job_id,
+                           (unsigned long long)jobs[i].memory_mb,
+                           (unsigned long long)jobs[i].page_faults,
+                           (unsigned long long)jobs[i].cpu_ms);
+
+        if (written < 0 || (size_t)written >= size - length)
+        {
+            break;
+        }
+
+        length += (size_t)written;
+    }
+
+    return length;
 }
 
 static void *heartbeat_thread(void *arg)

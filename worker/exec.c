@@ -17,7 +17,19 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include "protocol.h"
 #include "resources.h"
+
+/*
+ * How often a running job is sampled. macOS ignores RLIMIT_AS, so there
+ * the worker watches resident memory itself and has to look more often,
+ * or a program that grabs a lot of memory quickly can finish in between.
+ */
+#ifdef __APPLE__
+#define SAMPLE_INTERVAL_NS 50000000L
+#else
+#define SAMPLE_INTERVAL_NS 500000000L
+#endif
 
 typedef enum
 {
@@ -42,6 +54,11 @@ typedef struct
     int job_id;
     int cancel_requested;
     int active;
+
+    /* Latest telemetry sample, sent with the heartbeats. */
+    uint64_t memory_mb;
+    uint64_t page_faults;
+    uint64_t cpu_ms;
 } active_job_t;
 
 static active_job_t active_jobs[MAX_JOBS];
@@ -76,8 +93,8 @@ static int register_active_job(int job_id)
         return -1;
     }
 
+    memset(&active_jobs[free_slot], 0, sizeof(active_jobs[free_slot]));
     active_jobs[free_slot].job_id = job_id;
-    active_jobs[free_slot].cancel_requested = 0;
     active_jobs[free_slot].active = 1;
 
     pthread_mutex_unlock(&active_jobs_mutex);
@@ -123,6 +140,47 @@ static int unregister_active_job(int job_id)
 
     pthread_mutex_unlock(&active_jobs_mutex);
     return requested;
+}
+
+/* Remember the latest resource sample of a running job. */
+static void store_job_usage(int job_id, const worker_process_usage_t *usage)
+{
+    pthread_mutex_lock(&active_jobs_mutex);
+
+    for (int i = 0; i < MAX_JOBS; i++)
+    {
+        if (active_jobs[i].active && active_jobs[i].job_id == job_id)
+        {
+            active_jobs[i].memory_mb = usage->memory_usage_mb;
+            active_jobs[i].page_faults = usage->page_faults;
+            active_jobs[i].cpu_ms = usage->previous_cpu_time_ns / 1000000ULL;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&active_jobs_mutex);
+}
+
+int worker_list_job_usage(worker_job_usage_t *list, int max)
+{
+    int count = 0;
+
+    pthread_mutex_lock(&active_jobs_mutex);
+
+    for (int i = 0; i < MAX_JOBS && count < max; i++)
+    {
+        if (active_jobs[i].active)
+        {
+            list[count].job_id = active_jobs[i].job_id;
+            list[count].memory_mb = active_jobs[i].memory_mb;
+            list[count].page_faults = active_jobs[i].page_faults;
+            list[count].cpu_ms = active_jobs[i].cpu_ms;
+            count++;
+        }
+    }
+
+    pthread_mutex_unlock(&active_jobs_mutex);
+    return count;
 }
 
 int worker_cancel_job(int job_id)
@@ -486,7 +544,7 @@ static void cleanup_job_directory(const char *directory,
 }
 
 /* Update the job's resource usage information when a sample succeeds. */
-static void update_resource_usage(pid_t pid,
+static void update_resource_usage(int job_id, pid_t pid,
                                   worker_process_usage_t *usage,
                                   worker_exec_result_t *result)
 {
@@ -494,6 +552,8 @@ static void update_resource_usage(pid_t pid,
     {
         return;
     }
+
+    store_job_usage(job_id, usage);
 
     result->current_memory_usage_mb = usage->memory_usage_mb;
     result->cpu_usage_percent = usage->cpu_usage_percent;
@@ -613,6 +673,7 @@ int worker_execute_job_with_callback(
     int output_fd = -1;
     int log_fd = -1;
     off_t output_offset = 0;
+    int output_ticks = 0;
     struct timespec deadline;
     struct timespec next_resource_sample;
     worker_process_usage_t process_usage = {0};
@@ -910,25 +971,28 @@ int worker_execute_job_with_callback(
             return -1;
         }
 
-        if (read_new_output(
-                output_fd,
-                &output_offset,
-                job->id,
-                result,
-                callback,
-                context) != 0)
+        /* The loop ticks every 50 ms; send new output every ~500 ms. */
+        output_ticks++;
+
+        if (output_ticks >= OUTPUT_POLL_MS / 50)
         {
-            kill(-pid, SIGKILL);
+            output_ticks = 0;
 
-            if (!child_finished)
+            if (read_new_output(
+                    output_fd,
+                    &output_offset,
+                    job->id,
+                    result,
+                    callback,
+                    context) != 0)
             {
+                kill(-pid, SIGKILL);
                 waitpid(pid, &status, 0);
+                unregister_active_job(job->id);
+                close(output_fd);
+                cleanup_job_directory(job_directory, output_path);
+                return -1;
             }
-
-            unregister_active_job(job->id);
-            close(output_fd);
-            cleanup_job_directory(job_directory, output_path);
-            return -1;
         }
 
         if (!child_finished)
@@ -960,7 +1024,7 @@ int worker_execute_job_with_callback(
                 return -1;
             }
 
-            /* Sample resource usage approximately every 500 milliseconds. */
+            /* Sample resource usage every SAMPLE_INTERVAL_NS. */
             if (!child_finished)
             {
                 struct timespec now;
@@ -970,7 +1034,7 @@ int worker_execute_job_with_callback(
                      (now.tv_sec == next_resource_sample.tv_sec &&
                       now.tv_nsec >= next_resource_sample.tv_nsec)))
                 {
-                    update_resource_usage(pid, &process_usage, result);
+                    update_resource_usage(job->id, pid, &process_usage, result);
 
 #ifdef __APPLE__
                     if (job->ram_mb > 0 &&
@@ -996,7 +1060,7 @@ int worker_execute_job_with_callback(
 #endif
 
                     next_resource_sample = now;
-                    next_resource_sample.tv_nsec += 500000000L;
+                    next_resource_sample.tv_nsec += SAMPLE_INTERVAL_NS;
 
                     if (next_resource_sample.tv_nsec >= 1000000000L)
                     {
