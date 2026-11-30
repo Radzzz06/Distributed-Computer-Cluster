@@ -5,3 +5,16 @@ bin/
 *.dSYM/
 output.log
 .clangd
+
+# test scripts stay local
+tests/*.sh
+
+# logs from the scheduler and workers
+tests/logs/
+
+# job programs that build_jobs compiles
+tests/bin/
+
+# worker program cache
+cache/
+cache*/
