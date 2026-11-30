@@ -15,6 +15,12 @@
  */
 int runner_handle_assign(const char *payload, uint32_t length);
 
+/*
+ * Handle MSG_KILL: "<job_id> <reason>".
+ * Returns 0 if the job was told to stop, -1 if it is not running here.
+ */
+int runner_handle_kill(const char *payload, uint32_t length);
+
 /* Number of jobs that are running right now. */
 int runner_active_count(void);
 

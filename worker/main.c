@@ -349,6 +349,10 @@ static void serve_scheduler(void)
             runner_handle_assign(payload ? (char *)payload : "", length);
             break;
 
+        case MSG_KILL:
+            runner_handle_kill(payload ? (char *)payload : "", length);
+            break;
+
         case MSG_ERROR:
             wlog("Scheduler error: %.*s", (int)length,
                  payload ? (char *)payload : "");

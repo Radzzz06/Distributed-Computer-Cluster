@@ -19,6 +19,7 @@ typedef struct
     int timed_out;
     int memory_limit_exceeded;
     int cancelled;
+    int kill_reason;    /* KILL_CANCEL, KILL_PREEMPT or KILL_MIGRATE */
 
     uint64_t current_memory_usage_mb;
     uint64_t peak_memory_usage_mb;
@@ -67,5 +68,12 @@ int worker_list_job_usage(worker_job_usage_t *list, int max);
  * Returns 0 if cancellation was requested, -1 if the job is not active.
  */
 int worker_cancel_job(int job_id);
+
+/*
+ * Kill a running job for a reason from kill_reason_t. KILL_MIGRATE sends
+ * SIGTERM first and SIGKILL after MIGRATE_GRACE_SEC; the others SIGKILL.
+ * Returns 0 if the kill was requested, -1 if the job is not active.
+ */
+int worker_kill_job(int job_id, int reason);
 
 #endif

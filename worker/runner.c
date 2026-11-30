@@ -63,7 +63,7 @@ static void send_done(const job_t *job, const worker_exec_result_t *result,
         if (result->cancelled)
         {
             outcome = JOB_RESULT_KILLED;
-            kill_reason = KILL_CANCEL;
+            kill_reason = result->kill_reason;
         }
         else if (result->timed_out)
         {
@@ -205,5 +205,37 @@ int runner_handle_assign(const char *payload, uint32_t length)
     }
 
     pthread_detach(thread);
+    return 0;
+}
+
+int runner_handle_kill(const char *payload, uint32_t length)
+{
+    char text[64];
+    int job_id;
+    int reason;
+
+    if (length >= sizeof(text))
+    {
+        return -1;
+    }
+
+    memcpy(text, payload, length);
+    text[length] = '\0';
+
+    if (sscanf(text, "%d %d", &job_id, &reason) != 2)
+    {
+        wlog("Ignoring malformed kill request.");
+        return -1;
+    }
+
+    if (worker_kill_job(job_id, reason) != 0)
+    {
+        wlog("Kill for Job %d ignored: it is not running here.", job_id);
+        return -1;
+    }
+
+    wlog("Job %d kill requested (%s).", job_id,
+         reason == KILL_MIGRATE ? "migrate" :
+         reason == KILL_PREEMPT ? "preempt" : "cancel");
     return 0;
 }

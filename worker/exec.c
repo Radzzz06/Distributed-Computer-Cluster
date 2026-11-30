@@ -2,8 +2,10 @@
 
 #include "exec.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
@@ -52,7 +54,7 @@ typedef struct
 typedef struct
 {
     int job_id;
-    int cancel_requested;
+    int cancel_requested;    /* kill reason (KILL_CANCEL, ...), 0 if none */
     int active;
 
     /* Latest telemetry sample, sent with the heartbeats. */
@@ -185,13 +187,18 @@ int worker_list_job_usage(worker_job_usage_t *list, int max)
 
 int worker_cancel_job(int job_id)
 {
+    return worker_kill_job(job_id, KILL_CANCEL);
+}
+
+int worker_kill_job(int job_id, int reason)
+{
     pthread_mutex_lock(&active_jobs_mutex);
 
     for (int i = 0; i < MAX_JOBS; i++)
     {
         if (active_jobs[i].active && active_jobs[i].job_id == job_id)
         {
-            active_jobs[i].cancel_requested = 1;
+            active_jobs[i].cancel_requested = reason;
             pthread_mutex_unlock(&active_jobs_mutex);
             return 0;
         }
@@ -536,11 +543,54 @@ static int read_new_output(
 }
 
 /* Remove the temporary directory and its output file. */
+/*
+ * Delete a directory and everything in it: the output file, a copied
+ * binary, the checkpoint folder and whatever the job itself created.
+ */
+static void remove_tree(const char *path)
+{
+    DIR *dir = opendir(path);
+    struct dirent *entry;
+
+    if (dir == NULL)
+    {
+        unlink(path);
+        return;
+    }
+
+    while ((entry = readdir(dir)) != NULL)
+    {
+        char child[PATH_MAX];
+        struct stat info;
+
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0)
+        {
+            continue;
+        }
+
+        snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+
+        if (lstat(child, &info) == 0 && S_ISDIR(info.st_mode))
+        {
+            remove_tree(child);
+        }
+        else
+        {
+            unlink(child);
+        }
+    }
+
+    closedir(dir);
+    rmdir(path);
+}
+
+/* Remove the temporary job directory and everything inside it. */
 static void cleanup_job_directory(const char *directory,
                                   const char *output_path)
 {
-    unlink(output_path);
-    rmdir(directory);
+    (void)output_path;
+    remove_tree(directory);
 }
 
 /* Update the job's resource usage information when a sample succeeds. */
@@ -614,7 +664,19 @@ static void diagnose_execution_result(const job_t *job,
 
     if (result->cancelled)
     {
-        snprintf(reason, size, "Job cancelled");
+        if (result->kill_reason == KILL_PREEMPT)
+        {
+            snprintf(reason, size, "Preempted by a priority 1 job");
+        }
+        else if (result->kill_reason == KILL_MIGRATE)
+        {
+            snprintf(reason, size, "Stopped for migration");
+        }
+        else
+        {
+            snprintf(reason, size, "Cancelled by request");
+        }
+
         return;
     }
 
@@ -674,6 +736,8 @@ int worker_execute_job_with_callback(
     int log_fd = -1;
     off_t output_offset = 0;
     int output_ticks = 0;
+    int term_sent = 0;
+    struct timespec term_deadline = {0, 0};
     struct timespec deadline;
     struct timespec next_resource_sample;
     worker_process_usage_t process_usage = {0};
@@ -718,6 +782,12 @@ int worker_execute_job_with_callback(
         errno = ENAMETOOLONG;
         return -1;
     }
+
+    /*
+     * A directory left behind by a killed worker (or an earlier scheduler
+     * run that reused this job ID) must not stop the job from starting.
+     */
+    remove_tree(job_directory);
 
     if (mkdir(job_directory, 0700) != 0)
     {
@@ -936,7 +1006,19 @@ int worker_execute_job_with_callback(
      */
     while (!child_finished)
     {
-        if (cancellation_requested(job->id))
+        int kill_reason = cancellation_requested(job->id);
+
+        /* Migration: SIGTERM first so the job can save a last checkpoint. */
+        if (kill_reason == KILL_MIGRATE && !term_sent)
+        {
+            kill(-pid, SIGTERM);
+            term_sent = 1;
+            clock_gettime(CLOCK_MONOTONIC, &term_deadline);
+            term_deadline.tv_sec += MIGRATE_GRACE_SEC;
+        }
+        else if (kill_reason != 0 &&
+                 (kill_reason != KILL_MIGRATE ||
+                  deadline_reached(term_deadline) == 1))
         {
             kill(-pid, SIGKILL);
 
@@ -953,6 +1035,7 @@ int worker_execute_job_with_callback(
 
             child_finished = 1;
             result->cancelled = 1;
+            result->kill_reason = kill_reason;
             break;
         }
 
@@ -1134,6 +1217,13 @@ int worker_execute_job_with_callback(
     close(output_fd);
 
     result->timed_out = timed_out;
+
+    /* The job exited by itself during the migration grace period. */
+    if (term_sent && !result->cancelled)
+    {
+        result->cancelled = 1;
+        result->kill_reason = KILL_MIGRATE;
+    }
 
     if (WIFEXITED(status))
     {
