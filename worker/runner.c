@@ -137,6 +137,7 @@ static void *job_thread(void *arg)
     if (run->binary_path[0] != '\0')
     {
         files.binary_path = run->binary_path;
+        cache_mark_used(run->job.binary_hash);
     }
 
     if (result != NULL)
@@ -146,6 +147,11 @@ static void *job_thread(void *arg)
     }
 
     send_done(&run->job, result, result != NULL ? status : -1);
+
+    if (run->binary_path[0] != '\0')
+    {
+        cache_release(run->job.binary_hash);
+    }
 
     free(result);
     free(run);
