@@ -722,8 +722,54 @@ static void diagnose_execution_result(const job_t *job,
     }
 }
 
+/* Copy the cached program into the job directory, as an executable. */
+static int copy_program(const char *source, const char *destination)
+{
+    char buffer[8192];
+    ssize_t bytes;
+    int in = open(source, O_RDONLY);
+    int out;
+
+    if (in < 0)
+    {
+        return -1;
+    }
+
+    out = open(destination, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+
+    if (out < 0)
+    {
+        close(in);
+        return -1;
+    }
+
+    while ((bytes = read(in, buffer, sizeof(buffer))) > 0)
+    {
+        if (write(out, buffer, (size_t)bytes) != bytes)
+        {
+            bytes = -1;
+            break;
+        }
+    }
+
+    close(in);
+    close(out);
+    return bytes < 0 ? -1 : 0;
+}
+
 int worker_execute_job_with_callback(
     const job_t *job,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context)
+{
+    return worker_execute_job_with_files(job, NULL, result, callback,
+                                         context);
+}
+
+int worker_execute_job_with_files(
+    const job_t *job,
+    const worker_job_files_t *files,
     worker_exec_result_t *result,
     worker_output_callback_t callback,
     void *context)
@@ -750,6 +796,8 @@ int worker_execute_job_with_callback(
     char *arguments[MAX_CMD_LEN / 2 + 2];
     char job_directory[128];
     char output_path[160];
+    char program_path[PATH_MAX] = "";
+    char program_argument[PATH_MAX];
 
     struct passwd *nobody = NULL;
     int drop_privileges = (geteuid() == 0);
@@ -805,6 +853,28 @@ int worker_execute_job_with_callback(
     close(log_fd);
 
     /*
+     * A program that arrived as a file runs from a copy in the job
+     * directory. PATH commands (like ls) are run by name, with no copy.
+     */
+    if (files != NULL && files->binary_path != NULL)
+    {
+        const char *name = strrchr(arguments[0], '/');
+        name = name != NULL ? name + 1 : arguments[0];
+
+        snprintf(program_path, sizeof(program_path), "%s/%s",
+                 job_directory, name);
+        snprintf(program_argument, sizeof(program_argument), "./%s", name);
+
+        if (copy_program(files->binary_path, program_path) != 0)
+        {
+            cleanup_job_directory(job_directory, output_path);
+            return -1;
+        }
+
+        arguments[0] = program_argument;
+    }
+
+    /*
      * Root creates the job files first, then gives ownership to nobody
      * so the job can access its working directory after dropping privileges.
      */
@@ -814,7 +884,9 @@ int worker_execute_job_with_callback(
 
         if (nobody == NULL ||
             chown(job_directory, nobody->pw_uid, nobody->pw_gid) != 0 ||
-            chown(output_path, nobody->pw_uid, nobody->pw_gid) != 0)
+            chown(output_path, nobody->pw_uid, nobody->pw_gid) != 0 ||
+            (program_path[0] != '\0' &&
+             chown(program_path, nobody->pw_uid, nobody->pw_gid) != 0))
         {
             cleanup_job_directory(job_directory, output_path);
             return -1;

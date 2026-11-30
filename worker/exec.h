@@ -33,6 +33,12 @@ typedef struct
     int output_truncated;
 } worker_exec_result_t;
 
+/* Files that come with a job. Any field may be NULL. */
+typedef struct
+{
+    const char *binary_path;    /* cached program to copy into the job dir */
+} worker_job_files_t;
+
 /*
  * Execute a job, capture its output, and enforce its timeout.
  * Returns 0 if execution was monitored successfully, -1 on system error.
@@ -62,6 +68,17 @@ typedef struct
  * Returns how many jobs were copied.
  */
 int worker_list_job_usage(worker_job_usage_t *list, int max);
+
+/*
+ * Like worker_execute_job_with_callback(), but also places the job's files
+ * (the transferred program) in its directory before it starts.
+ */
+int worker_execute_job_with_files(
+    const job_t *job,
+    const worker_job_files_t *files,
+    worker_exec_result_t *result,
+    worker_output_callback_t callback,
+    void *context);
 
 /*
  * Request cancellation of a currently executing job.

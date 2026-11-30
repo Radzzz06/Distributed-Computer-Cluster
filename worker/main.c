@@ -453,6 +453,14 @@ static int serve_scheduler(void)
             runner_handle_assign(payload ? (char *)payload : "", length);
             break;
 
+        case MSG_BINARY_SEND:
+            runner_handle_binary(payload ? (char *)payload : "", length);
+            break;
+
+        case MSG_BINARY_CACHED:
+            runner_handle_cached(payload ? (char *)payload : "", length);
+            break;
+
         case MSG_KILL:
             runner_handle_kill(payload ? (char *)payload : "", length);
             break;

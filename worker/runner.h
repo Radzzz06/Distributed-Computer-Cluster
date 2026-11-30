@@ -16,6 +16,18 @@
 int runner_handle_assign(const char *payload, uint32_t length);
 
 /*
+ * Handle MSG_BINARY_SEND: "<job_id> <hash> <offset> <total> <name>\n<bytes>".
+ * Jobs waiting for this program start once the last chunk is stored.
+ */
+int runner_handle_binary(const char *payload, uint32_t length);
+
+/*
+ * Handle MSG_BINARY_CACHED: "<job_id> <hash>". If the cached file has
+ * disappeared, ask the scheduler for the whole file again.
+ */
+int runner_handle_cached(const char *payload, uint32_t length);
+
+/*
  * Handle MSG_KILL: "<job_id> <reason>".
  * Returns 0 if the job was told to stop, -1 if it is not running here.
  */

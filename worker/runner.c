@@ -3,18 +3,37 @@
 #include "runner.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+#include "cache.h"
 #include "exec.h"
 #include "protocol.h"
 #include "sched_link.h"
+#include "sha256.h"
+
+/* One assigned job and the cached program it runs from (if any). */
+typedef struct
+{
+    job_t job;
+    char binary_path[PATH_MAX];
+} run_t;
+
+#define MAX_PENDING 64
 
 static pthread_mutex_t runner_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int active_count = 0;
+
+/*
+ * Jobs whose program has not arrived yet. Only the main thread touches
+ * this list, so it needs no lock.
+ */
+static run_t *pending[MAX_PENDING];
+static int pending_count = 0;
 
 int runner_active_count(void)
 {
@@ -101,28 +120,86 @@ static void send_done(const job_t *job, const worker_exec_result_t *result,
                          kill_reason, peak_mb, diagnosis);
 }
 
-static void *job_thread(void *arg)
+static void job_finished(void)
 {
-    job_t *job = arg;
-    worker_exec_result_t *result = malloc(sizeof(*result));
-    int status = -1;
-
-    if (result != NULL)
-    {
-        status = worker_execute_job_with_callback(job, result, send_output,
-                                                  NULL);
-    }
-
-    send_done(job, result, result != NULL ? status : -1);
-
-    free(result);
-    free(job);
-
     pthread_mutex_lock(&runner_mutex);
     active_count--;
     pthread_mutex_unlock(&runner_mutex);
+}
+
+static void *job_thread(void *arg)
+{
+    run_t *run = arg;
+    worker_exec_result_t *result = malloc(sizeof(*result));
+    worker_job_files_t files = {NULL};
+    int status = -1;
+
+    if (run->binary_path[0] != '\0')
+    {
+        files.binary_path = run->binary_path;
+    }
+
+    if (result != NULL)
+    {
+        status = worker_execute_job_with_files(&run->job, &files, result,
+                                               send_output, NULL);
+    }
+
+    send_done(&run->job, result, result != NULL ? status : -1);
+
+    free(result);
+    free(run);
+    job_finished();
 
     return NULL;
+}
+
+/* Report a job that never got to start, and forget it. */
+static void fail_unstarted(run_t *run, const char *outcome, int kill_reason,
+                           const char *diagnosis)
+{
+    wlog("Job %d not started: %s.", run->job.id, diagnosis);
+    sched_link_send_text(MSG_JOB_DONE, "%d %s %d 0\n%s", run->job.id, outcome,
+                         kill_reason, diagnosis);
+    free(run);
+    job_finished();
+}
+
+static void start_run(run_t *run)
+{
+    pthread_t thread;
+
+    wlog("Job %d ASSIGNED, forking...", run->job.id);
+
+    if (pthread_create(&thread, NULL, job_thread, run) != 0)
+    {
+        fail_unstarted(run, JOB_RESULT_FAIL, 0,
+                       "Worker could not start a job thread");
+        return;
+    }
+
+    pthread_detach(thread);
+}
+
+/* Start every waiting job whose program is now in the cache. */
+static void start_waiting_jobs(const char *hash)
+{
+    int i = 0;
+
+    while (i < pending_count)
+    {
+        run_t *run = pending[i];
+
+        if (strcmp(run->job.binary_hash, hash) != 0 ||
+            cache_find(hash, run->binary_path, sizeof(run->binary_path)) != 0)
+        {
+            i++;
+            continue;
+        }
+
+        pending[i] = pending[--pending_count];
+        start_run(run);
+    }
 }
 
 /* Parse "<id> <cores> <ram_mb> <gpus> <timeout_s> <hash> <user>\n<cmd>". */
@@ -172,40 +249,125 @@ static int parse_assign(const char *payload, uint32_t length, job_t *job)
 
 int runner_handle_assign(const char *payload, uint32_t length)
 {
-    pthread_t thread;
-    job_t *job = malloc(sizeof(*job));
+    run_t *run = calloc(1, sizeof(*run));
 
-    if (job == NULL)
+    if (run == NULL)
     {
         return -1;
     }
 
-    if (parse_assign(payload, length, job) != 0)
+    if (parse_assign(payload, length, &run->job) != 0)
     {
         wlog("Ignoring malformed job assignment.");
-        free(job);
+        free(run);
         return -1;
     }
-
-    wlog("Job %d ASSIGNED, forking...", job->id);
 
     pthread_mutex_lock(&runner_mutex);
     active_count++;
     pthread_mutex_unlock(&runner_mutex);
 
-    if (pthread_create(&thread, NULL, job_thread, job) != 0)
+    /* A PATH command, or a program we already have: start right away. */
+    if (run->job.binary_hash[0] == '\0' ||
+        cache_find(run->job.binary_hash, run->binary_path,
+                   sizeof(run->binary_path)) == 0)
     {
-        pthread_mutex_lock(&runner_mutex);
-        active_count--;
-        pthread_mutex_unlock(&runner_mutex);
+        start_run(run);
+        return 0;
+    }
 
-        sched_link_send_text(MSG_JOB_DONE, "%d %s 0\n%s", job->id,
-                             JOB_RESULT_FAIL, "Worker could not start a job thread");
-        free(job);
+    if (pending_count >= MAX_PENDING)
+    {
+        fail_unstarted(run, JOB_RESULT_FAIL, 0, "Too many jobs waiting");
         return -1;
     }
 
-    pthread_detach(thread);
+    wlog("Job %d ASSIGNED, waiting for its program to arrive.", run->job.id);
+    pending[pending_count++] = run;
+    return 0;
+}
+
+int runner_handle_binary(const char *payload, uint32_t length)
+{
+    char header[512];
+    char hash[SHA256_HEX_LEN];
+    char name[256];
+    int job_id;
+    long offset;
+    long total;
+    const char *newline = memchr(payload, '\n', length);
+    size_t header_length;
+
+    if (newline == NULL ||
+        (header_length = (size_t)(newline - payload)) >= sizeof(header))
+    {
+        return -1;
+    }
+
+    memcpy(header, payload, header_length);
+    header[header_length] = '\0';
+
+    if (sscanf(header, "%d %64s %ld %ld %255s", &job_id, hash, &offset,
+               &total, name) != 5)
+    {
+        wlog("Ignoring malformed program transfer.");
+        return -1;
+    }
+
+    int stored = cache_store_chunk(hash, name, offset, total, newline + 1,
+                                   length - header_length - 1);
+
+    if (stored == 1)
+    {
+        wlog("Stored program %s (%ld bytes) in the cache.", name, total);
+        start_waiting_jobs(hash);
+    }
+    else if (stored < 0)
+    {
+        /* Fail every job that was waiting for this program. */
+        for (int i = pending_count - 1; i >= 0; i--)
+        {
+            if (strcmp(pending[i]->job.binary_hash, hash) == 0)
+            {
+                run_t *run = pending[i];
+                pending[i] = pending[--pending_count];
+                fail_unstarted(run, JOB_RESULT_FAIL, 0,
+                               "Program transfer failed");
+            }
+        }
+    }
+
+    return stored < 0 ? -1 : 0;
+}
+
+int runner_handle_cached(const char *payload, uint32_t length)
+{
+    char text[128];
+    char hash[SHA256_HEX_LEN];
+    char path[PATH_MAX];
+    int job_id;
+
+    if (length >= sizeof(text))
+    {
+        return -1;
+    }
+
+    memcpy(text, payload, length);
+    text[length] = '\0';
+
+    if (sscanf(text, "%d %64s", &job_id, hash) != 2)
+    {
+        return -1;
+    }
+
+    /* The scheduler thinks we have it; if the file is gone, say so. */
+    if (cache_find(hash, path, sizeof(path)) != 0)
+    {
+        wlog("Job %d: cached program is missing, asking for the full file.",
+             job_id);
+        sched_link_send_text(MSG_BINARY_MISSING, "%d %s", job_id, hash);
+    }
+
     return 0;
 }
 
@@ -231,6 +393,19 @@ int runner_handle_kill(const char *payload, uint32_t length)
 
     if (worker_kill_job(job_id, reason) != 0)
     {
+        /* Maybe it is still waiting for its program. */
+        for (int i = 0; i < pending_count; i++)
+        {
+            if (pending[i]->job.id == job_id)
+            {
+                run_t *run = pending[i];
+                pending[i] = pending[--pending_count];
+                fail_unstarted(run, JOB_RESULT_KILLED, reason,
+                               "Killed before it started");
+                return 0;
+            }
+        }
+
         wlog("Kill for Job %d ignored: it is not running here.", job_id);
         return -1;
     }
@@ -244,6 +419,13 @@ int runner_handle_kill(const char *payload, uint32_t length)
 void runner_stop_all(void)
 {
     worker_job_usage_t jobs[256];
+
+    /* Jobs still waiting for a program are simply dropped. */
+    while (pending_count > 0)
+    {
+        free(pending[--pending_count]);
+        job_finished();
+    }
 
     /* Ask again each round: a job thread may only just have started. */
     while (runner_active_count() > 0)
