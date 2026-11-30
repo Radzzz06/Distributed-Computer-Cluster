@@ -5,12 +5,14 @@
 #include <string.h>
 #include <unistd.h>
 #include <limits.h>
+#include <poll.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
+#include "cache.h"
 #include "resources.h"
 #include "discovery.h"
 #include "protocol.h"
@@ -19,6 +21,10 @@
 #include "runner.h"
 #include "sched_link.h"
 #include "telemetry.h"
+
+/* Set by the SIGINT handler; Ctrl+C means "drain", like typing it. */
+static volatile sig_atomic_t got_sigint = 0;
+static int draining = 0;
 
 typedef struct
 {
@@ -323,24 +329,122 @@ static int connect_and_register(const worker_args_t *args)
         return -1;
     }
 
+    /* Tell the scheduler which programs survived in our cache. */
+    cache_send_report();
+
     return 0;
 }
 
-/* Read and handle scheduler messages until the connection drops. */
-static void serve_scheduler(void)
+static void on_sigint(int signal_number)
+{
+    (void)signal_number;
+    got_sigint = 1;
+}
+
+/* Stop taking new jobs, finish the running ones, then exit. */
+static void start_drain(void)
+{
+    if (draining)
+    {
+        wlog("Already draining (%d active jobs).", runner_active_count());
+        return;
+    }
+
+    draining = 1;
+    wlog("Draining initiated locally.");
+    sched_link_send(MSG_DRAIN_NOTICE, NULL, 0);
+}
+
+/* Handle one admin command typed on stdin. Returns -1 once stdin closed. */
+static int handle_stdin(void)
+{
+    char line[128];
+    ssize_t length = read(STDIN_FILENO, line, sizeof(line) - 1);
+
+    if (length <= 0)
+    {
+        return -1;
+    }
+
+    line[length] = '\0';
+    line[strcspn(line, "\r\n")] = '\0';
+
+    if (strcmp(line, "drain") == 0)
+    {
+        start_drain();
+    }
+    else if (line[0] != '\0')
+    {
+        wlog("Unknown command '%s' (only 'drain' is supported).", line);
+    }
+
+    return 0;
+}
+
+/*
+ * Read and handle scheduler messages and stdin commands.
+ * Returns 1 once a drain has finished, 0 if the connection dropped.
+ */
+static int serve_scheduler(void)
 {
     int fd = sched_link_fd();
+    int stdin_open = 1;
 
     while (1)
     {
+        struct pollfd fds[2];
+        int count = 1;
         uint8_t type;
         void *payload = NULL;
         uint32_t length = 0;
 
+        fds[0].fd = fd;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+
+        if (stdin_open)
+        {
+            fds[1].fd = STDIN_FILENO;
+            fds[1].events = POLLIN;
+            fds[1].revents = 0;
+            count = 2;
+        }
+
+        int ready = poll(fds, (nfds_t)count, 200);
+
+        if (got_sigint)
+        {
+            got_sigint = 0;
+            printf("\n");
+            start_drain();
+        }
+
+        if (draining && runner_active_count() == 0)
+        {
+            wlog("Drain complete (0 active jobs). Exiting gracefully.");
+            return 1;
+        }
+
+        if (ready <= 0)
+        {
+            continue;
+        }
+
+        if (stdin_open && (fds[1].revents & (POLLIN | POLLHUP)) &&
+            handle_stdin() != 0)
+        {
+            stdin_open = 0;
+        }
+
+        if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR)))
+        {
+            continue;
+        }
+
         if (msg_recv(fd, &type, &payload, &length) != 0)
         {
             wlog("Lost connection to scheduler.");
-            return;
+            return 0;
         }
 
         switch (type)
@@ -381,7 +485,15 @@ int main(int argc, char *argv[])
     /* A closed socket must give an error from send(), not kill the worker. */
     signal(SIGPIPE, SIG_IGN);
 
+    /* No SA_RESTART, so Ctrl+C interrupts poll() and we can start draining. */
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_sigint;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+
     clamp_capacity(&args);
+    cache_init();
 
     if (geteuid() != 0)
     {
@@ -403,8 +515,33 @@ int main(int argc, char *argv[])
 
     wlog("Heartbeat active. Waiting for jobs...");
 
-    serve_scheduler();
-    sched_link_detach();
+    while (serve_scheduler() == 0)
+    {
+        /* Connection lost: kill our jobs and come back as a new worker. */
+        sched_link_detach();
+        runner_stop_all();
 
+        if (draining)
+        {
+            wlog("Lost connection while draining. Exiting.");
+            return EXIT_SUCCESS;
+        }
+
+        wlog("Running jobs killed. Registering again as a new worker...");
+
+        while (connect_and_register(&args) != 0)
+        {
+            if (got_sigint)
+            {
+                return EXIT_FAILURE;
+            }
+
+            sleep(2);
+        }
+
+        wlog("Heartbeat active. Waiting for jobs...");
+    }
+
+    sched_link_detach();
     return EXIT_SUCCESS;
 }

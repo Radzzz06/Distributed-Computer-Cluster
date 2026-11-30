@@ -39,6 +39,7 @@ void sched_link_detach(void)
     pthread_mutex_lock(&state_mutex);
     fd = link_fd;
     link_fd = -1;
+    worker_id = 0;    /* the next registration gives a new ID */
     pthread_mutex_unlock(&state_mutex);
 
     if (fd < 0)

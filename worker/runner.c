@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "exec.h"
 #include "protocol.h"
@@ -238,4 +239,23 @@ int runner_handle_kill(const char *payload, uint32_t length)
          reason == KILL_MIGRATE ? "migrate" :
          reason == KILL_PREEMPT ? "preempt" : "cancel");
     return 0;
+}
+
+void runner_stop_all(void)
+{
+    worker_job_usage_t jobs[256];
+
+    /* Ask again each round: a job thread may only just have started. */
+    while (runner_active_count() > 0)
+    {
+        int count = worker_list_job_usage(jobs, 256);
+        struct timespec delay = {0, 100000000L};
+
+        for (int i = 0; i < count; i++)
+        {
+            worker_kill_job(jobs[i].job_id, KILL_CANCEL);
+        }
+
+        nanosleep(&delay, NULL);
+    }
 }

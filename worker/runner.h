@@ -24,4 +24,7 @@ int runner_handle_kill(const char *payload, uint32_t length);
 /* Number of jobs that are running right now. */
 int runner_active_count(void);
 
+/* Kill every running job and wait until all of them have finished. */
+void runner_stop_all(void);
+
 #endif
