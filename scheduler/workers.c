@@ -91,10 +91,101 @@ void workers_register(conn_t *c, const register_msg_t *m){
     log_line("[SCHEDULER] Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d", w->id, w->cores, w->ram_mb, w->gpus);
 }
 
+// hb <cpu_load> <njobs>\nt <job_id> <ram_mb> <page_faults> <cpu_ms> (one line per running job)
+static void handle_heartbeat(worker_t *w, char *text){
+    w->last_heartbeat = time(NULL);
+    w->last_seen = mono_now();
+    w->missed_heartbeats = 0;
+
+    char *save = NULL;
+    for (char *line = strtok_r(text, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
+        int load, count, id, ram;
+        long faults, cpu_ms;
+        if (sscanf(line, "HB %d %d", &load, &count) == 2) {
+            w->cpu_load = load;
+        } 
+        else if (sscanf(line, "T %d %d %ld %ld", &id, &ram, &faults, &cpu_ms) == 4) {
+            job_t *job = jobs_find(id);
+            if (job == NULL || job->worker_id != w->id || job->state != JOB_RUNNING) continue;
+            job->tel_ram_mb = ram;
+            job->tel_page_faults = faults;
+            job->tel_cpu_ms = cpu_ms;
+            if (ram > job->peak_ram_mb) job->peak_ram_mb = ram;
+        }
+    }
+    sched_request_pass();
+}
+
+// <job_id>\n<raw output>
+static void handle_output(worker_t *w, const char *text, uint32_t len){
+    const char *nl = memchr(text, '\n', len);
+    if (nl == NULL) return;
+    job_t *job = jobs_find(atoi(text));
+    if (job == NULL || job->worker_id != w->id) return;
+    outbuf_append(job, nl + 1, len - (size_t)(nl + 1 - text));
+}
+
+// final state: log, event, logs -f footer, dependencies
+static void finish_job(job_t *job, job_state_t state, const char *reason){
+    job->state = state;
+    snprintf(job->reason, sizeof(job->reason), "%s", reason);
+
+    if (state == JOB_COMPLETED) {
+        log_line("[SCHEDULER] Job %d RUNNING -> COMPLETED on Worker %d", job->id, job->worker_id);
+        events_job(job, "Job %d COMPLETED successfully.", job->id);
+    } else {
+        log_line("[SCHEDULER] Job %d RUNNING -> %s (%s)", job->id, events_job_state_name(state), reason);
+        events_job(job, "Job %d %s. Reason: %s.", job->id, events_job_state_name(state), reason);
+    }
+    outbuf_job_finished(job);
+    deps_on_job_finished(job);
+}
+
+// <job_id> <ok|fail|killed> <kill_reason> <peak_ram_mb>\n<diagnosis>
+static void handle_done(worker_t *w, char *text){
+    int id, kill_reason = 0, peak_mb = 0;
+    char result[16];
+    if (sscanf(text, "%d %15s %d %d", &id, result, &kill_reason, &peak_mb) < 2) return;
+    char *nl = strchr(text, '\n');
+    const char *diagnosis = nl ? nl + 1 : "";
+
+    job_t *job = jobs_find(id);
+    if (job == NULL || job->worker_id != w->id) {
+        log_line("[SCHEDULER] Worker %d reported unknown Job %d, ignoring", w->id, id);
+        return;
+    }
+    // resources are held while running, or while a cancel kill is in flight
+    int holding = job->state == JOB_RUNNING || (job->state == JOB_CANCELLED && job->kill_pending);
+    if (!holding) return;
+
+    sched_release_resources(job);
+    // short jobs can end before any heartbeat, so the final report has the peak too
+    if (peak_mb > job->peak_ram_mb) job->peak_ram_mb = peak_mb;
+
+    if (job->state == JOB_CANCELLED) {
+        job->kill_pending = 0;
+        log_line("[SCHEDULER] Job %d kill confirmed by Worker %d", id, w->id);
+    } else if (strcmp(result, JOB_RESULT_OK) == 0) {
+        finish_job(job, JOB_COMPLETED, "exit code 0");
+    } else {
+        finish_job(job, JOB_FAILED, diagnosis[0] ? diagnosis : "unknown failure");
+    }
+    job->kill_pending = 0;
+    sched_request_pass();
+}
+
 // every message from a registered worker
 void workers_handle_msg(conn_t *c, uint8_t type, char *text, uint32_t len){
-    (void)c; (void)text; (void)len;
-    log_line("[SCHEDULER] Worker %d sent unhandled message type %d", c->worker_id, type);
+    worker_t *w = worker_find(c->worker_id);
+    if (w == NULL) return;
+
+    switch (type) {
+    case MSG_HEARTBEAT:  handle_heartbeat(w, text); break;
+    case MSG_JOB_OUTPUT: handle_output(w, text, len); break;
+    case MSG_JOB_DONE:   handle_done(w, text); break;
+    default:
+        log_line("[SCHEDULER] Worker %d sent unhandled message type %d", w->id, type);
+    }
 }
 
 // socket closed, missed heartbeats decide if it is dead

@@ -1,13 +1,20 @@
 #ifndef SCHED_WORKERS_H
 #define SCHED_WORKERS_H
 
-#include "conn.h"
-#include "../common/protocol.h"
-#include "../common/types.h"
+#include "dependencies.h"
+#include "events.h"
+#include "outbuf.h"
+#include "queue.h"
+#include "sched.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "conn.h"
+#include "../common/protocol.h"
+#include "../common/types.h"
+
 
 #include "../common/log.h"
 

@@ -57,7 +57,7 @@ typedef enum {
     MSG_REGISTER = 1, // register_msg_t (12 bytes) - in host byte order
     MSG_HEARTBEAT, // HB <cpu_load> <countofjobs> \nT <id> <ram_mb> <page_faults> <cpu_ms> for all running jobs
     MSG_JOB_OUTPUT, // <job_id>\n <raw output bytes>
-    MSG_JOB_DONE, // <job_id> <result> <kill_reason>\n<diagnosis> (0 if none)
+    MSG_JOB_DONE, // <job_id> <result> <kill_reason> <peak_ram_mb>\n<diagnosis> (0 if none)
     MSG_BINARY_MISSING, // <job_id>
     MSG_CACHE_REPORT, // hash per line
     MSG_CHECKPOINT_DATA, // <job_id> <ckpt_num>\n <raw bytes>
