@@ -1,4 +1,5 @@
 #include "commands.h"
+#include "cache.h"
 #include "cancel.h"
 #include "dependencies.h"
 #include "events.h"
@@ -12,7 +13,8 @@
 // table of all workers
 static void cmd_nodes(conn_t *c){
     char out[MAX_TEXT_PAYLOAD];
-    int len = snprintf(out, sizeof(out), "Cluster Status\n%-6s%-11s%-21s%-19s%-19s%s\n", "ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
+    int len = snprintf(out, sizeof(out), "Cluster Status\n%-6s%-11s%-21s%-19s%-19s%s\n",
+                       "ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
     int count = 0;
 
     for (int i = 0; i < MAX_WORKERS && len < (int)sizeof(out) - 200; i++) {
@@ -22,7 +24,8 @@ static void cmd_nodes(conn_t *c){
         snprintf(cores, sizeof(cores), "%d / %d", w->free_cores, w->cores);
         snprintf(ram, sizeof(ram), "%d / %d", w->free_ram_mb, w->ram_mb);
         snprintf(gpu, sizeof(gpu), "%d / %d", w->free_gpus, w->gpus);
-        len += snprintf(out + len, sizeof(out) - (size_t)len, "%-6d%-11s%-21s%-19s%-19s%d\n", w->id, worker_state_name(w->state), cores, ram, gpu, w->njobs);
+        len += snprintf(out + len, sizeof(out) - (size_t)len, "%-6d%-11s%-21s%-19s%-19s%d\n",
+                        w->id, worker_state_name(w->state), cores, ram, gpu, w->njobs);
         count++;
     }
     if (count == 0) snprintf(out + len, sizeof(out) - (size_t)len, "(no workers connected)\n");
@@ -31,7 +34,8 @@ static void cmd_nodes(conn_t *c){
 
 // one of the submit options
 static int is_flag(const char *w){
-    const char *flags[] = { "-cores", "-ram", "-time", "-prio", "-gpu", "-depends-on", "-group", "-every", "-preemptible", NULL };
+    const char *flags[] = { "-cores", "-ram", "-time", "-prio", "-gpu", "-depends-on",
+                            "-group", "-every", "-preemptible", NULL };
     for (int i = 0; flags[i] != NULL; i++) {
         if (strcmp(w, flags[i]) == 0) return 1;
     }
@@ -52,16 +56,15 @@ static void cmd_submit(conn_t *c, char *line){
     char *words[MAX_WORDS];
     int n = 0;
     char *save = NULL;
-    for (char *w = strtok_r(line, " \t", &save); w != NULL && n < MAX_WORDS; w = strtok_r(NULL, " \t", &save)){
+    for (char *w = strtok_r(line, " \t", &save); w != NULL && n < MAX_WORDS; w = strtok_r(NULL, " \t", &save))
         words[n++] = w;
-    }
 
     job_t tmpl;
     memset(&tmpl, 0, sizeof(tmpl));
     snprintf(tmpl.user, sizeof(tmpl.user), "%s", c->user);
 
-    int i;
-    for (i = 1; i < n && !is_flag(words[i]); i++) {
+    int i = 1;
+    for (; i < n && !is_flag(words[i]); i++) {
         size_t used = strlen(tmpl.cmd);
         snprintf(tmpl.cmd + used, sizeof(tmpl.cmd) - used, "%s%s", used ? " " : "", words[i]);
     }
@@ -133,22 +136,21 @@ static void cmd_submit(conn_t *c, char *line){
         return;
     }
     job->state = deps_initial_state(job);
+    cache_prepare_job(job);
     log_line("[SCHEDULER] Job %d SUBMITTED by %s (%s)", job->id, c->user, events_job_state_name(job->state));
 
     if (job->state == JOB_QUEUED) {
         queue_push(job);
         sched_request_pass();
         conn_send_text(c, MSG_CMD_REPLY, "Job submitted.\nJob ID assigned: %d", job->id);
-    } 
-    else if (job->state == JOB_WAITING) {
+    } else if (job->state == JOB_WAITING) {
         char list[128] = "";
         for (int d = 0; d < job->ndeps; d++) {
             size_t used = strlen(list);
             snprintf(list + used, sizeof(list) - used, "%s%d", d ? ", " : "", job->deps[d]);
         }
         conn_send_text(c, MSG_CMD_REPLY, "Job submitted (WAITING on Job %s).\nJob ID assigned: %d", list, job->id);
-    } 
-    else {
+    } else {
         snprintf(job->reason, sizeof(job->reason), "a dependency already failed");
         conn_send_text(c, MSG_CMD_REPLY, "Job submitted but CANCELLED: a dependency already failed.\nJob ID assigned: %d", job->id);
     }
@@ -172,17 +174,21 @@ static void cmd_status(conn_t *c, int id){
     if (job->state == JOB_RUNNING) {
         len += snprintf(out + len, sizeof(out) - (size_t)len, "Current RAM: %dMB / %dMB Limit\nPage Faults: %ld\nCPU Time: %.1fs\n",
                         job->tel_ram_mb, job->ram_mb, job->tel_page_faults, job->tel_cpu_ms / 1000.0);
-    } 
-    else if (job->start_time != 0) {
+    } else if (job->start_time != 0) {
         len += snprintf(out + len, sizeof(out) - (size_t)len, "Peak RAM: %dMB / %dMB Limit\nCPU Time: %.1fs\n",
                         job->peak_ram_mb, job->ram_mb, job->tel_cpu_ms / 1000.0);
     }
-    if (job->attempts > 0) len += snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Lost attempts: %d of %d\n", id, job->attempts, MAX_ATTEMPTS);
-    if (job->reason[0] != '\0') len += snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Reason: %s\n", id, job->reason);
+    if (job->attempts > 0)
+        len += snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Lost attempts: %d of %d\n", id, job->attempts, MAX_ATTEMPTS);
+    if (job->reason[0] != '\0')
+        len += snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Reason: %s\n", id, job->reason);
 
-    if (job->state == JOB_RUNNING) snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Assigned to: Worker %d", id, job->worker_id);
-    else if (job->start_time == 0 || job->state == JOB_QUEUED || job->state == JOB_WAITING) snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Assigned to: None", id);
-    else snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Last ran on: Worker %d", id, job->worker_id);
+    if (job->state == JOB_RUNNING)
+        snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Assigned to: Worker %d", id, job->worker_id);
+    else if (job->start_time == 0 || job->state == JOB_QUEUED || job->state == JOB_WAITING)
+        snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Assigned to: None", id);
+    else
+        snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Last ran on: Worker %d", id, job->worker_id);
     conn_send_text(c, MSG_CMD_REPLY, "%s", out);
 }
 

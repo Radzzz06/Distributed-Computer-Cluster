@@ -1,4 +1,10 @@
 #include "workers.h"
+#include "cache.h"
+#include "dependencies.h"
+#include "events.h"
+#include "outbuf.h"
+#include "queue.h"
+#include "sched.h"
 
 worker_t workers[MAX_WORKERS];
 static int next_worker_id = FIRST_WORKER_ID;
@@ -168,6 +174,12 @@ static void handle_done(worker_t *w, char *text){
     if (job->state == JOB_CANCELLED) {
         job->kill_pending = 0;
         log_line("[SCHEDULER] Job %d kill confirmed by Worker %d", id, w->id);
+    } else if (strcmp(result, JOB_RESULT_KILLED) == 0 && kill_reason == KILL_PREEMPT) {
+        // a preemption is not a fault, so no attempt is used
+        job->state = JOB_QUEUED;
+        queue_push(job);
+        log_line("[SCHEDULER] Job %d RUNNING -> QUEUED (preempted by Job %d)", id, job->hold_for_job);
+        events_job(job, "Job %d preempted by a priority 1 job, moved back to QUEUED.", id);
     } else if (strcmp(result, JOB_RESULT_OK) == 0) {
         finish_job(job, JOB_COMPLETED, "");
     } else {
@@ -186,6 +198,8 @@ void workers_handle_msg(conn_t *c, uint8_t type, char *text, uint32_t len){
     case MSG_HEARTBEAT:  handle_heartbeat(w, text); break;
     case MSG_JOB_OUTPUT: handle_output(w, text, len); break;
     case MSG_JOB_DONE:   handle_done(w, text); break;
+    case MSG_BINARY_MISSING: cache_handle_missing(w, text); break;
+    case MSG_CACHE_REPORT:   cache_handle_report(w, text); break;
     case MSG_DRAIN_NOTICE:
         if (w->state != WORKER_DRAINING) {
             log_line("[SCHEDULER] Worker %d %s -> DRAINING (drain started on the worker)", w->id, worker_state_name(w->state));

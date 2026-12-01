@@ -1,4 +1,5 @@
 #include "sched.h"
+#include "cache.h"
 #include "events.h"
 #include "queue.h"
 #include "workers.h"
@@ -52,16 +53,28 @@ static int qualifies(const worker_t *w, const job_t *job){
     return w->id != 0 && w->state == WORKER_ALIVE && w->fd >= 0 && fits(w, job);
 }
 
-// 1 if worker a should be chosen over worker b
-static int better_worker(const worker_t *a, const worker_t *b){
+// 1 if worker a should be chosen over worker b:
+// idle > binary cached > lower cpu > fewer jobs
+static int better_worker(const worker_t *a, const worker_t *b, const job_t *job){
+    int idle_a = a->njobs == 0, idle_b = b->njobs == 0;
+    if (idle_a != idle_b) return idle_a;
+    int cached_a = cache_worker_has(a, job->binary_hash), cached_b = cache_worker_has(b, job->binary_hash);
+    if (cached_a != cached_b) return cached_a;
     if ((int)a->cpu_load != (int)b->cpu_load) return a->cpu_load < b->cpu_load;
     if (a->njobs != b->njobs) return a->njobs < b->njobs;
     return a->id < b->id;
 }
 
 // why win was picked over other, for the log
-static void describe_choice(const worker_t *win, const worker_t *other, char *buf, size_t size){
-    if ((int)win->cpu_load != (int)other->cpu_load)
+static void describe_choice(const worker_t *win, const worker_t *other, const job_t *job, char *buf, size_t size){
+    int idle_w = win->njobs == 0, idle_o = other->njobs == 0;
+    int cached_w = cache_worker_has(win, job->binary_hash), cached_o = cache_worker_has(other, job->binary_hash);
+
+    if (idle_w != idle_o)
+        snprintf(buf, size, "idle vs busy");
+    else if (cached_w != cached_o)
+        snprintf(buf, size, "binary cached vs not cached, both %s", idle_w ? "idle" : "busy");
+    else if ((int)win->cpu_load != (int)other->cpu_load)
         snprintf(buf, size, "CPU %d%% vs %d%%", (int)win->cpu_load, (int)other->cpu_load);
     else if (win->njobs != other->njobs)
         snprintf(buf, size, "%d running jobs vs %d", win->njobs, other->njobs);
@@ -92,6 +105,9 @@ static void start_job(job_t *job, worker_t *w){
     w->free_gpus -= job->gpus;
     w->njobs++;
 
+    // after the worker is chosen: the program (or "already cached"), then the assignment
+    cache_send_binary(job, w);
+
     char head[256];
     snprintf(head, sizeof(head), "%d %d %d %d %d %s %s\n", job->id, job->cores, job->ram_mb, job->gpus,
              job->timeout_s, job->binary_hash[0] ? job->binary_hash : "-", job->user);
@@ -111,10 +127,10 @@ static int match_and_start(job_t *job){
     for (int i = 0; i < MAX_WORKERS; i++) {
         worker_t *w = &workers[i];
         if (!qualifies(w, job)) continue;
-        if (best == NULL || better_worker(w, best)) {
+        if (best == NULL || better_worker(w, best, job)) {
             second = best;
             best = w;
-        } else if (second == NULL || better_worker(w, second)) {
+        } else if (second == NULL || better_worker(w, second, job)) {
             second = w;
         }
     }
@@ -122,13 +138,87 @@ static int match_and_start(job_t *job){
 
     if (second != NULL) {
         char why[128];
-        describe_choice(best, second, why, sizeof(why));
+        describe_choice(best, second, job, why, sizeof(why));
         log_line("[SCHEDULER] Job %d -> Worker %d (chosen over %d: %s)", job->id, best->id, second->id, why);
     } else {
         log_line("[SCHEDULER] Job %d -> Worker %d (only qualifying worker)", job->id, best->id);
     }
     start_job(job, best);
     return 1;
+}
+
+// victims: lowest priority (highest number) first, newest first among equals
+static int compare_victims(const void *a, const void *b){
+    const job_t *x = *(job_t *const *)a;
+    const job_t *y = *(job_t *const *)b;
+    if (x->priority != y->priority) return y->priority - x->priority;
+    return y->id - x->id;
+}
+
+// finds preemptible jobs on w to kill so job fits. returns how many, or -1 if impossible.
+static int pick_victims(worker_t *w, const job_t *job, job_t **victims){
+    if (w->id == 0 || w->state != WORKER_ALIVE || w->fd < 0) return -1;
+    if (w->cores < job->cores || w->ram_mb < job->ram_mb || w->gpus < job->gpus) return -1;
+
+    job_t *candidates[MAX_JOBS];
+    int n = 0;
+    for (int i = 0; i < jobs_count(); i++) {
+        job_t *j = jobs_at(i);
+        if (j->state == JOB_RUNNING && j->worker_id == w->id && j->preemptible && !j->kill_pending) candidates[n++] = j;
+    }
+    qsort(candidates, (size_t)n, sizeof(candidates[0]), compare_victims);
+
+    // take victims one by one until the job fits, and no more
+    int cores = w->free_cores, ram = w->free_ram_mb, gpus = w->free_gpus;
+    int count = 0;
+    while (cores < job->cores || ram < job->ram_mb || gpus < job->gpus) {
+        if (count == n) return -1;
+        cores += candidates[count]->cores;
+        ram += candidates[count]->ram_mb;
+        gpus += candidates[count]->gpus;
+        victims[count] = candidates[count];
+        count++;
+    }
+    return count;
+}
+
+// step 4a: a priority 1 job with no match kills just enough preemptible jobs
+static void try_preempt(job_t *job){
+    for (int i = 0; i < jobs_count(); i++) {
+        job_t *j = jobs_at(i);
+        if (j->hold_for_job == job->id && j->kill_pending == KILL_PREEMPT) return; // kills already on the way
+    }
+
+    job_t *best[MAX_JOBS], *victims[MAX_JOBS];
+    int best_count = -1;
+    worker_t *best_worker = NULL;
+
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        int count = pick_victims(&workers[i], job, victims);
+        if (count > 0 && (best_count < 0 || count < best_count)) {
+            best_count = count;
+            best_worker = &workers[i];
+            memcpy(best, victims, (size_t)count * sizeof(victims[0]));
+        }
+    }
+    if (best_worker == NULL) return;
+
+    for (int i = 0; i < best_count; i++) {
+        job_t *v = best[i];
+        v->kill_pending = KILL_PREEMPT;
+        v->hold_for_job = job->id;
+        workers_send_text(best_worker, MSG_KILL, "%d %d", v->id, KILL_PREEMPT);
+        log_line("[SCHEDULER] Job %d preempts Job %d (priority %d) on Worker %d", job->id, v->id, v->priority, best_worker->id);
+    }
+}
+
+// preempted jobs wait until the priority 1 job that took their place has started
+static int held_back(job_t *job){
+    if (job->hold_for_job == 0) return 0;
+    job_t *holder = jobs_find(job->hold_for_job);
+    if (holder != NULL && holder->state == JOB_QUEUED) return 1;
+    job->hold_for_job = 0;   // it started, was cancelled or failed: release the hold
+    return 0;
 }
 
 // one scheduling pass over the queued jobs
@@ -145,9 +235,11 @@ static void run_pass(void){
 
     for (int i = 0; i < n; i++) {
         job_t *job = order[i];
+        if (held_back(job)) continue;
         if (match_and_start(job)) continue;
 
         // step 4: no worker qualifies
+        if (job->priority == 1) try_preempt(job);
         if (algo == ALGO_FIFO) break;
     }
 }
