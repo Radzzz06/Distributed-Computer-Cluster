@@ -33,10 +33,23 @@ typedef struct
     int output_truncated;
 } worker_exec_result_t;
 
+/* Called with the contents of each new checkpoint the job writes. */
+typedef void (*worker_checkpoint_callback_t)(
+    int job_id,
+    const char *data,
+    size_t length,
+    void *context);
+
 /* Files that come with a job. Any field may be NULL. */
 typedef struct
 {
     const char *binary_path;    /* cached program to copy into the job dir */
+
+    const char *checkpoint_data;    /* checkpoint to resume from */
+    size_t checkpoint_length;
+
+    worker_checkpoint_callback_t checkpoint_callback;
+    void *checkpoint_context;
 } worker_job_files_t;
 
 /*

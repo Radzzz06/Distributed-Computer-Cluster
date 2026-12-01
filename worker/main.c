@@ -461,6 +461,10 @@ static int serve_scheduler(void)
             runner_handle_cached(payload ? (char *)payload : "", length);
             break;
 
+        case MSG_CHECKPOINT_PUSH:
+            runner_handle_checkpoint(payload ? (char *)payload : "", length);
+            break;
+
         case MSG_KILL:
             runner_handle_kill(payload ? (char *)payload : "", length);
             break;

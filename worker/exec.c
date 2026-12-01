@@ -19,8 +19,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include "checkpoint.h"
 #include "protocol.h"
 #include "resources.h"
+
+extern char **environ;
 
 /*
  * How often a running job is sampled. macOS ignores RLIMIT_AS, so there
@@ -757,6 +760,69 @@ static int copy_program(const char *source, const char *destination)
     return bytes < 0 ? -1 : 0;
 }
 
+/* Copy the worker's environment and add OSN_CHECKPOINT_DIR=<dir>. */
+static char **build_environment(char *checkpoint_variable)
+{
+    size_t name_length = strlen(ENV_CHECKPOINT_DIR);
+    size_t count = 0;
+    size_t used = 0;
+    char **list;
+
+    while (environ[count] != NULL)
+    {
+        count++;
+    }
+
+    list = malloc((count + 2) * sizeof(char *));
+
+    if (list == NULL)
+    {
+        return NULL;
+    }
+
+    for (size_t i = 0; i < count; i++)
+    {
+        if (strncmp(environ[i], ENV_CHECKPOINT_DIR, name_length) != 0 ||
+            environ[i][name_length] != '=')
+        {
+            list[used++] = environ[i];
+        }
+    }
+
+    list[used++] = checkpoint_variable;
+    list[used] = NULL;
+    return list;
+}
+
+/* Send the job's checkpoint to the scheduler if it wrote a new one. */
+static void send_new_checkpoint(int job_id, const char *dir,
+                                checkpoint_stamp_t *stamp,
+                                const worker_job_files_t *files)
+{
+    if (files == NULL || files->checkpoint_callback == NULL)
+    {
+        return;
+    }
+
+    char *buffer = malloc(MAX_CHECKPOINT_SIZE);
+
+    if (buffer == NULL)
+    {
+        return;
+    }
+
+    long length = checkpoint_read_if_changed(dir, stamp, buffer,
+                                             MAX_CHECKPOINT_SIZE);
+
+    if (length > 0)
+    {
+        files->checkpoint_callback(job_id, buffer, (size_t)length,
+                                   files->checkpoint_context);
+    }
+
+    free(buffer);
+}
+
 int worker_execute_job_with_callback(
     const job_t *job,
     worker_exec_result_t *result,
@@ -798,6 +864,10 @@ int worker_execute_job_with_files(
     char output_path[160];
     char program_path[PATH_MAX] = "";
     char program_argument[PATH_MAX];
+    char checkpoint_dir[256];
+    char checkpoint_variable[300];
+    checkpoint_stamp_t checkpoint_last;
+    char **job_environment = NULL;
 
     struct passwd *nobody = NULL;
     int drop_privileges = (geteuid() == 0);
@@ -899,6 +969,26 @@ int worker_execute_job_with_files(
                 "job privilege dropping is disabled.\n");
     }
 
+    /*
+     * Every job gets $OSN_CHECKPOINT_DIR. A checkpoint from an earlier run
+     * is placed there first, so the job resumes from it.
+     */
+    if (checkpoint_prepare(job_directory,
+                           files != NULL ? files->checkpoint_data : NULL,
+                           files != NULL ? files->checkpoint_length : 0,
+                           drop_privileges ? nobody->pw_uid : (uid_t)-1,
+                           drop_privileges ? nobody->pw_gid : (gid_t)-1,
+                           checkpoint_dir, sizeof(checkpoint_dir)) != 0)
+    {
+        cleanup_job_directory(job_directory, output_path);
+        return -1;
+    }
+
+    /* A restored checkpoint is not a new one. */
+    checkpoint_stamp(checkpoint_dir, &checkpoint_last);
+    snprintf(checkpoint_variable, sizeof(checkpoint_variable), "%s=%s",
+             ENV_CHECKPOINT_DIR, checkpoint_dir);
+
     if (job->timeout_s > 0)
     {
         if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
@@ -947,7 +1037,15 @@ int worker_execute_job_with_files(
         return -1;
     }
 
+    /* Built before fork(): the child must not call malloc(). */
+    job_environment = build_environment(checkpoint_variable);
+
     pid = fork();
+
+    if (pid > 0)
+    {
+        free(job_environment);
+    }
 
     if (pid < 0)
     {
@@ -1018,6 +1116,11 @@ int worker_execute_job_with_files(
         {
             report_child_failure(
                 error_pipe[1], CHILD_STAGE_RESOURCE_LIMITS, errno);
+        }
+
+        if (job_environment != NULL)
+        {
+            environ = job_environment;
         }
 
         execvp(arguments[0], arguments);
@@ -1214,6 +1317,9 @@ int worker_execute_job_with_files(
                     }
 #endif
 
+                    send_new_checkpoint(job->id, checkpoint_dir,
+                                        &checkpoint_last, files);
+
                     next_resource_sample = now;
                     next_resource_sample.tv_nsec += SAMPLE_INTERVAL_NS;
 
@@ -1335,6 +1441,9 @@ int worker_execute_job_with_files(
     {
         diagnose_execution_result(job, result);
     }
+
+    /* A job stopped with SIGTERM (migrate) may have saved one last time. */
+    send_new_checkpoint(job->id, checkpoint_dir, &checkpoint_last, files);
 
     cleanup_job_directory(job_directory, output_path);
 

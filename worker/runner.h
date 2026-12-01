@@ -28,6 +28,12 @@ int runner_handle_binary(const char *payload, uint32_t length);
 int runner_handle_cached(const char *payload, uint32_t length);
 
 /*
+ * Handle MSG_CHECKPOINT_PUSH: "<job_id> <ckpt_num>\n<bytes>". The data is
+ * kept until the job is assigned, then placed in its OSN_CHECKPOINT_DIR.
+ */
+int runner_handle_checkpoint(const char *payload, uint32_t length);
+
+/*
  * Handle MSG_KILL: "<job_id> <reason>".
  * Returns 0 if the job was told to stop, -1 if it is not running here.
  */

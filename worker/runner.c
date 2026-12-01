@@ -21,7 +21,19 @@ typedef struct
 {
     job_t job;
     char binary_path[PATH_MAX];
+    int checkpoints_sent;
+
+    char *checkpoint;           /* checkpoint to resume from, or NULL */
+    size_t checkpoint_length;
 } run_t;
+
+/* A checkpoint the scheduler pushed for a job that is about to start. */
+typedef struct
+{
+    int job_id;
+    char *data;
+    size_t length;
+} pushed_checkpoint_t;
 
 #define MAX_PENDING 64
 
@@ -34,6 +46,15 @@ static int active_count = 0;
  */
 static run_t *pending[MAX_PENDING];
 static int pending_count = 0;
+
+static pushed_checkpoint_t pushed[MAX_PENDING];
+static int pushed_count = 0;
+
+static void free_run(run_t *run)
+{
+    free(run->checkpoint);
+    free(run);
+}
 
 int runner_active_count(void)
 {
@@ -120,6 +141,25 @@ static void send_done(const job_t *job, const worker_exec_result_t *result,
                          kill_reason, peak_mb, diagnosis);
 }
 
+/* Forward a new checkpoint: "<job_id> <ckpt_num>\n<raw bytes>". */
+static void send_checkpoint(int job_id, const char *data, size_t length,
+                            void *context)
+{
+    run_t *run = context;
+    char header[48];
+
+    run->checkpoints_sent++;
+    snprintf(header, sizeof(header), "%d %d\n", job_id,
+             run->checkpoints_sent);
+
+    if (sched_link_send_with_data(MSG_CHECKPOINT_DATA, header, data,
+                                  length) == 0)
+    {
+        wlog("Job %d checkpoint #%d sent (%zu bytes).", job_id,
+             run->checkpoints_sent, length);
+    }
+}
+
 static void job_finished(void)
 {
     pthread_mutex_lock(&runner_mutex);
@@ -131,8 +171,14 @@ static void *job_thread(void *arg)
 {
     run_t *run = arg;
     worker_exec_result_t *result = malloc(sizeof(*result));
-    worker_job_files_t files = {NULL};
+    worker_job_files_t files;
     int status = -1;
+
+    memset(&files, 0, sizeof(files));
+    files.checkpoint_callback = send_checkpoint;
+    files.checkpoint_context = run;
+    files.checkpoint_data = run->checkpoint;
+    files.checkpoint_length = run->checkpoint_length;
 
     if (run->binary_path[0] != '\0')
     {
@@ -154,7 +200,7 @@ static void *job_thread(void *arg)
     }
 
     free(result);
-    free(run);
+    free_run(run);
     job_finished();
 
     return NULL;
@@ -167,7 +213,7 @@ static void fail_unstarted(run_t *run, const char *outcome, int kill_reason,
     wlog("Job %d not started: %s.", run->job.id, diagnosis);
     sched_link_send_text(MSG_JOB_DONE, "%d %s %d 0\n%s", run->job.id, outcome,
                          kill_reason, diagnosis);
-    free(run);
+    free_run(run);
     job_finished();
 }
 
@@ -272,6 +318,20 @@ int runner_handle_assign(const char *payload, uint32_t length)
     pthread_mutex_lock(&runner_mutex);
     active_count++;
     pthread_mutex_unlock(&runner_mutex);
+
+    /* The scheduler sends a saved checkpoint just before the assignment. */
+    for (int i = 0; i < pushed_count; i++)
+    {
+        if (pushed[i].job_id == run->job.id)
+        {
+            run->checkpoint = pushed[i].data;
+            run->checkpoint_length = pushed[i].length;
+            pushed[i] = pushed[--pushed_count];
+            wlog("Job %d will resume from its checkpoint (%zu bytes).",
+                 run->job.id, run->checkpoint_length);
+            break;
+        }
+    }
 
     /* A PATH command, or a program we already have: start right away. */
     if (run->job.binary_hash[0] == '\0' ||
@@ -429,8 +489,13 @@ void runner_stop_all(void)
     /* Jobs still waiting for a program are simply dropped. */
     while (pending_count > 0)
     {
-        free(pending[--pending_count]);
+        free_run(pending[--pending_count]);
         job_finished();
+    }
+
+    while (pushed_count > 0)
+    {
+        free(pushed[--pushed_count].data);
     }
 
     /* Ask again each round: a job thread may only just have started. */
@@ -446,4 +511,46 @@ void runner_stop_all(void)
 
         nanosleep(&delay, NULL);
     }
+}
+
+int runner_handle_checkpoint(const char *payload, uint32_t length)
+{
+    char header[64];
+    int job_id;
+    int number;
+    const char *newline = memchr(payload, '\n', length);
+    size_t header_length;
+
+    if (newline == NULL ||
+        (header_length = (size_t)(newline - payload)) >= sizeof(header))
+    {
+        return -1;
+    }
+
+    memcpy(header, payload, header_length);
+    header[header_length] = '\0';
+
+    if (sscanf(header, "%d %d", &job_id, &number) != 2 ||
+        pushed_count >= MAX_PENDING)
+    {
+        return -1;
+    }
+
+    size_t data_length = length - header_length - 1;
+    char *data = malloc(data_length > 0 ? data_length : 1);
+
+    if (data == NULL)
+    {
+        return -1;
+    }
+
+    memcpy(data, newline + 1, data_length);
+
+    pushed[pushed_count].job_id = job_id;
+    pushed[pushed_count].data = data;
+    pushed[pushed_count].length = data_length;
+    pushed_count++;
+
+    wlog("Received checkpoint #%d for Job %d.", number, job_id);
+    return 0;
 }
