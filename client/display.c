@@ -79,10 +79,21 @@ void display_error(const char *text, uint32_t len)
     print_text("[Client] Error: ", text, len);
 }
 
+// Short answers that read like client messages get the "[Client]" prefix
+static int is_client_style_reply(const char *cmd)
+{
+    const char *cmds[] = { "submit", "cancel", "migrate", "cancel-cron", NULL };
+    for (int i = 0; cmds[i] != NULL; i++) 
+    {
+        if (strcmp(cmd, cmds[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 void display_reply(const char *text, uint32_t len, const char *last_cmd)
 {
-    // Replies to "submit" look like "[Client] Job submitted
-    if (strcmp(last_cmd, "submit") != 0) 
+    // Replies to "submit" look like "[Client] Job submitted", tables (nodes, crons, status) are printed as they are
+    if (!is_client_style_reply(last_cmd)) 
     {
         print_text(NULL, text, len);
         return;
