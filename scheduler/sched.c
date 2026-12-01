@@ -7,6 +7,15 @@
 static sched_algo_t algo = ALGO_FIFO;
 static int pass_requested = 0;
 
+// cores held by each user's running jobs, rebuilt at the start of every pass
+typedef struct {
+    char user[MAX_USER_LEN];
+    int  cores;
+} user_usage_t;
+
+static user_usage_t usage[MAX_JOBS];
+static int nusage = 0;
+
 // fifo or priority, picked once at start up
 void sched_init(sched_algo_t a){
     algo = a;
@@ -92,6 +101,30 @@ void sched_release_resources(job_t *job){
     if (w->njobs > 0) w->njobs--;
 }
 
+// cores held by this user's running jobs
+static int *user_cores(const char *user){
+    for (int i = 0; i < nusage; i++) {
+        if (strcmp(usage[i].user, user) == 0) return &usage[i].cores;
+    }
+    snprintf(usage[nusage].user, MAX_USER_LEN, "%s", user);
+    usage[nusage].cores = 0;
+    return &usage[nusage++].cores;
+}
+
+// rebuilds the per user core counts
+static void count_user_cores(void){
+    nusage = 0;
+    for (int i = 0; i < jobs_count(); i++) {
+        job_t *job = jobs_at(i);
+        if (job->state == JOB_RUNNING) *user_cores(job->user) += job->cores;
+    }
+}
+
+// more than 50% of the cores of all non-dead workers (exactly 50% is fine)
+static int over_quota(const char *user){
+    return *user_cores(user) * 2 > workers_total_cores();
+}
+
 // marks the job running and sends it to the worker
 static void start_job(job_t *job, worker_t *w){
     queue_remove(job->id);
@@ -104,6 +137,7 @@ static void start_job(job_t *job, worker_t *w){
     w->free_ram_mb -= job->ram_mb;
     w->free_gpus -= job->gpus;
     w->njobs++;
+    *user_cores(job->user) += job->cores;
 
     // after the worker is chosen: the program (or "already cached"), then the assignment
     cache_send_binary(job, w);
@@ -232,10 +266,28 @@ static void run_pass(void){
         if (job != NULL && job->state == JOB_QUEUED) order[n++] = job;
     }
     qsort(order, (size_t)n, sizeof(order[0]), compare_jobs);
+    count_user_cores();
 
     for (int i = 0; i < n; i++) {
         job_t *job = order[i];
         if (held_back(job)) continue;
+
+        // user quota: skip a user over 50% if another user (not over quota) is waiting
+        if (over_quota(job->user)) {
+            job_t *other = NULL;
+            for (int k = 0; k < n && other == NULL; k++) {
+                job_t *o = order[k];
+                if (o->state == JOB_QUEUED && strcmp(o->user, job->user) != 0 && !over_quota(o->user)) other = o;
+            }
+            if (other != NULL) {
+                if (job->quota_logged_for != other->id) {
+                    log_line("[SCHEDULER] Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)",
+                             job->id, job->user, other->id, other->user);
+                    job->quota_logged_for = other->id;
+                }
+                continue;
+            }
+        }
         if (match_and_start(job)) continue;
 
         // step 4: no worker qualifies
