@@ -1,5 +1,6 @@
 #include "workers.h"
 #include "cache.h"
+#include "checkpoint.h"
 #include "dependencies.h"
 #include "events.h"
 #include "outbuf.h"
@@ -180,6 +181,15 @@ static void handle_done(worker_t *w, char *text){
         queue_push(job);
         log_line("[SCHEDULER] Job %d RUNNING -> QUEUED (preempted by Job %d)", id, job->hold_for_job);
         events_job(job, "Job %d preempted by a priority 1 job, moved back to QUEUED.", id);
+    } else if (strcmp(result, JOB_RESULT_KILLED) == 0 && kill_reason == KILL_MIGRATE) {
+        // migration is not a fault either, no attempt used
+        job->state = JOB_QUEUED;
+        queue_push(job);
+        log_line("[SCHEDULER] Job %d RUNNING -> QUEUED (migrated off Worker %d)", id, w->id);
+        if (job->ckpt_num > 0)
+            events_job(job, "Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.", id, w->id, job->ckpt_num);
+        else
+            events_job(job, "Job %d stopped on Worker %d and moved back to QUEUED; it restarts from the beginning.", id, w->id);
     } else if (strcmp(result, JOB_RESULT_OK) == 0) {
         finish_job(job, JOB_COMPLETED, "");
     } else {
@@ -200,6 +210,7 @@ void workers_handle_msg(conn_t *c, uint8_t type, char *text, uint32_t len){
     case MSG_JOB_DONE:   handle_done(w, text); break;
     case MSG_BINARY_MISSING: cache_handle_missing(w, text); break;
     case MSG_CACHE_REPORT:   cache_handle_report(w, text); break;
+    case MSG_CHECKPOINT_DATA: checkpoint_store(w, text, len); break;
     case MSG_DRAIN_NOTICE:
         if (w->state != WORKER_DRAINING) {
             log_line("[SCHEDULER] Worker %d %s -> DRAINING (drain started on the worker)", w->id, worker_state_name(w->state));

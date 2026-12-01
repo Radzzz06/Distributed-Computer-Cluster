@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200112L
 #include "net.h"
 
+// calls send until everything is out
 int send_all(int fd, const void *buf, size_t n)
 {
     const char *p = buf;
@@ -37,6 +38,7 @@ int send_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
+// calls recv until n bytes arrived
 int recv_all(int fd, void *buf, size_t n)
 {
     char *p = buf;
@@ -72,6 +74,7 @@ int recv_all(int fd, void *buf, size_t n)
     return 0;
 }
 
+// one frame: 1 byte type, 4 byte length, payload
 int msg_send(int fd, uint8_t type, const void *payload, uint32_t plen)
 {
     uint32_t length = htonl(plen);
@@ -106,6 +109,7 @@ int msg_send(int fd, uint8_t type, const void *payload, uint32_t plen)
     return 0;
 }
 
+// reads one frame, the caller frees the payload
 int msg_recv(
     int fd,
     uint8_t *type,
@@ -163,6 +167,7 @@ int msg_recv(
     return 0;
 }
 
+// tcp socket listening on port
 int net_listen(int port)
 {
     int fd;
@@ -211,6 +216,7 @@ int net_listen(int port)
     return fd;
 }
 
+// connects to host:port, -1 on failure
 int net_connect(const char *host, int port)
 {
     int fd;

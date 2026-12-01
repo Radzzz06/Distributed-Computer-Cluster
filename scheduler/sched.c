@@ -1,5 +1,6 @@
 #include "sched.h"
 #include "cache.h"
+#include "checkpoint.h"
 #include "events.h"
 #include "queue.h"
 #include "workers.h"
@@ -139,7 +140,9 @@ static void start_job(job_t *job, worker_t *w){
     w->njobs++;
     *user_cores(job->user) += job->cores;
 
-    // after the worker is chosen: the program (or "already cached"), then the assignment
+    // after the worker is chosen: saved checkpoint first, then the program
+    // (or "already cached"), then the assignment itself
+    checkpoint_push(job, w);
     cache_send_binary(job, w);
 
     char head[256];
@@ -169,6 +172,13 @@ static int match_and_start(job_t *job){
         }
     }
     if (best == NULL) return 0;
+
+    // a migrated job avoids the worker it left, if another one qualifies
+    if (second != NULL && best->id == job->excluded_worker) {
+        log_line("[SCHEDULER] Job %d -> Worker %d (chosen over %d: job was migrated off it)", job->id, second->id, best->id);
+        start_job(job, second);
+        return 1;
+    }
 
     if (second != NULL) {
         char why[128];

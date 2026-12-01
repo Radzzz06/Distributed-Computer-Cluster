@@ -1,6 +1,7 @@
 #include "commands.h"
 #include "cache.h"
 #include "cancel.h"
+#include "cron.h"
 #include "dependencies.h"
 #include "events.h"
 #include "outbuf.h"
@@ -114,14 +115,16 @@ static void cmd_submit(conn_t *c, char *line){
         conn_send_text(c, MSG_ERROR, "-every cannot be combined with -depends-on.");
         return;
     }
-    if (every > 0) {
-        conn_send_text(c, MSG_ERROR, "Recurring jobs (-every) are not supported yet.");
-        return;
-    }
-
     char err[128];
     if (depends != NULL && deps_parse(depends, &tmpl, err, sizeof(err)) != 0) {
         conn_send_text(c, MSG_ERROR, "%s", err);
+        return;
+    }
+    if (every > 0) {
+        // a template, not a job: the cron module makes the copies
+        char reply[256];
+        if (cron_register(&tmpl, every, reply, sizeof(reply)) < 0) conn_send_text(c, MSG_ERROR, "%s", reply);
+        else conn_send_text(c, MSG_CMD_REPLY, "%s", reply);
         return;
     }
     if (queue_is_full()) {
@@ -178,6 +181,9 @@ static void cmd_status(conn_t *c, int id){
         len += snprintf(out + len, sizeof(out) - (size_t)len, "Peak RAM: %dMB / %dMB Limit\nCPU Time: %.1fs\n",
                         job->peak_ram_mb, job->ram_mb, job->tel_cpu_ms / 1000.0);
     }
+    if (job->ckpt_num > 0)
+        len += snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Checkpoint: #%d, %ld bytes, %lds ago\n",
+                        id, job->ckpt_num, job->ckpt_size, (long)(time(NULL) - job->ckpt_time));
     if (job->attempts > 0)
         len += snprintf(out + len, sizeof(out) - (size_t)len, "[Job %d] Lost attempts: %d of %d\n", id, job->attempts, MAX_ATTEMPTS);
     if (job->reason[0] != '\0')
@@ -192,6 +198,35 @@ static void cmd_status(conn_t *c, int id){
     conn_send_text(c, MSG_CMD_REPLY, "%s", out);
 }
 
+// migrate <id>: sigterm, sigkill 2 s later, then back to queued on another worker
+static void cmd_migrate(conn_t *c, int id){
+    job_t *job = jobs_find(id);
+    if (job == NULL) {
+        conn_send_text(c, MSG_ERROR, "Job %d does not exist.", id);
+        return;
+    }
+    if (job->state != JOB_RUNNING || job->kill_pending) {
+        conn_send_text(c, MSG_ERROR, "Job %d is not RUNNING (it is %s), cannot migrate.", id,
+                       job->kill_pending ? "already being stopped" : events_job_state_name(job->state));
+        return;
+    }
+    worker_t *w = worker_find(job->worker_id);
+    if (w == NULL || w->fd < 0) {
+        conn_send_text(c, MSG_ERROR, "Worker %d of Job %d is not reachable.", job->worker_id, id);
+        return;
+    }
+
+    job->kill_pending = KILL_MIGRATE;
+    job->excluded_worker = w->id;
+    workers_send_text(w, MSG_KILL, "%d %d", id, KILL_MIGRATE);
+    log_line("[SCHEDULER] Job %d migrating off Worker %d (requested by %s)", id, w->id, c->user);
+
+    if (job->ckpt_num > 0)
+        conn_send_text(c, MSG_CMD_REPLY, "Migrating Job %d off Worker %d. It will resume from checkpoint #%d.", id, w->id, job->ckpt_num);
+    else
+        conn_send_text(c, MSG_CMD_REPLY, "Migrating Job %d off Worker %d. It has no checkpoint yet, so it restarts from the beginning.", id, w->id);
+}
+
 // one command line from a client
 void commands_handle(conn_t *c, char *line)
 {
@@ -202,7 +237,9 @@ void commands_handle(conn_t *c, char *line)
     if (strcmp(line, "nodes") == 0) cmd_nodes(c);
     else if (strncmp(line, "submit ", 7) == 0) cmd_submit(c, line);
     else if (sscanf(line, "status %d", &id) == 1) cmd_status(c, id);
+    else if (sscanf(line, "migrate %d", &id) == 1) cmd_migrate(c, id);
     else if (outbuf_handle_cmd(c, line)) return;
     else if (cancel_handle_cmd(c->fd, c->user, line)) return;
+    else if (cron_handle_cmd(c->fd, c->user, line)) return;
     else conn_send_text(c, MSG_ERROR, "Unknown command '%s'.", line);
 }

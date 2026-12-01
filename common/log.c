@@ -1,6 +1,7 @@
 #include "log.h"
 #include <string.h>
 
+// one line with a [hh:mm:ss] timestamp, used by every component
 void log_line(const char *fmt, ...) {
     char line[4096];
     time_t now = time(NULL);

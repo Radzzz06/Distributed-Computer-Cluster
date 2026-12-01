@@ -1,4 +1,5 @@
 #include "conn.h"
+#include "cron.h"
 #include "sched.h"
 #include "workers.h"
 #include "../common/discovery.h"
@@ -21,6 +22,7 @@ static int parse_port(const char *s){
 
 // runs about once a second, whatever else is going on
 static void every_second(void){
+    cron_tick();
     sched_request_pass();
 }
 
