@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <ctype.h>
 
 // Client state
 static int sock = -1;  // TCP socket to the scheduler
@@ -65,6 +66,7 @@ static int parse_args(int argc, char *argv[])
         if (strcmp(argv[i], "-user") == 0 && i + 1 < argc) 
         {
             snprintf(username, sizeof(username), "%s", argv[++i]);
+            if (!valid_username(username)) return -1;
         } else if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) 
         {
             discovery_port = parse_port(argv[++i]);
@@ -114,6 +116,24 @@ static int read_line_raw(char *buf, size_t size)
     return (int)len;
 }
 
+static int valid_username(const char *s)
+{
+    size_t len = strlen(s);
+    if (len == 0 || len >= MAX_USER_LEN)
+    {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.')
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // Asks for a username if -user wasn't given
 static int ask_username(void)
 {
@@ -127,9 +147,9 @@ static int ask_username(void)
         {
             return -1; // stdin closed
         }
-        if (strchr(line, ' ') != NULL || strlen(line) >= MAX_USER_LEN)
+        if (!valid_username(line))
         {
-            printf("Username must be one word, under %d characters.\n", MAX_USER_LEN);
+            printf("Username must be 1-%d characters (letters, digits, '_', '-', '.').\n", MAX_USER_LEN - 1);
             continue;
         }
         strcpy(username, line); // length was checked above

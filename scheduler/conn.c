@@ -1,6 +1,7 @@
 #include "conn.h"
 #include "commands.h"
 #include "workers.h"
+#include <ctype.h>
 
 conn_t *conns[MAX_CONNS];
 
@@ -168,13 +169,23 @@ int conn_fill_pollfds(struct pollfd *pfds, conn_t **map){
     return n;
 }
 
+static int valid_username(const char *s){
+    size_t len = strlen(s);
+    if (len == 0 || len >= MAX_USER_LEN) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '_' && c != '-') return 0;
+    }
+    return 1;
+}
+
 // first message of a client: its username
 static void client_login(conn_t *c, char *name){
     size_t len = strlen(name);
     while (len > 0 && (name[len - 1] == '\n' || name[len - 1] == '\r' || name[len - 1] == ' ')) name[--len] = '\0';
 
-    if (len == 0 || len >= MAX_USER_LEN || strchr(name, ' ') != NULL) {
-        conn_send_text(c, MSG_ERROR, "Username must be one word, under %d characters.", MAX_USER_LEN);
+    if (!valid_username(name)) {
+        conn_send_text(c, MSG_ERROR, "Username must be 1-%d characters (letters, digits, '_', '-', '.').", MAX_USER_LEN - 1);
         conn_close(c);
         return;
     }

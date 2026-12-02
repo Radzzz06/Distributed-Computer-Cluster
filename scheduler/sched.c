@@ -41,6 +41,24 @@ int sched_effective_prio(const job_t *job){
     return prio < 1 ? 1 : prio;
 }
 
+// effective priority each queued job had at the last pass, so a promotion is logged once
+static int last_prio[MAX_JOBS + 1];
+
+// log every aging promotion (priority only)
+static void log_aging(job_t **order, int n){
+    if (algo != ALGO_PRIORITY) return;
+    for (int i = 0; i < n; i++) {
+        job_t *job = order[i];
+        if (job->id < 1 || job->id > MAX_JOBS) continue;
+        int prio = sched_effective_prio(job);
+        if (prio < job->priority && prio != last_prio[job->id]) {
+            int waited = (int)(time(NULL) - job->queued_time);
+            log_line("[SCHEDULER] Job %d aged: priority %d -> %d (waited %ds)", job->id, job->priority, prio, waited);
+        }
+        last_prio[job->id] = prio;
+    }
+}
+
 // sort order for step 1 of the pass
 static int compare_jobs(const void *a, const void *b){
     const job_t *x = *(job_t *const *)a;
@@ -275,6 +293,7 @@ static void run_pass(void){
         job_t *job = queue_at(i);
         if (job != NULL && job->state == JOB_QUEUED) order[n++] = job;
     }
+    log_aging(order, n);
     qsort(order, (size_t)n, sizeof(order[0]), compare_jobs);
     count_user_cores();
 
