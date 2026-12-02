@@ -73,3 +73,16 @@ course-project/
 └── tests/
     └── discovery_test.c      # Radhika
 ```
+
+## Assumptions
+
+- Worker reconnect: after losing the scheduler, the worker keeps retrying forever. The client gives up after 10 attempts.
+- Fork limit without root:RLIMIT_NPROC is applied only when the worker runs as root, because otherwise it would limit the user's own processes.
+- Preemption: only jobs submitted with-prio 1 can preempt. Jobs aged to effective priority 1 don't.
+- macOS memory: a job is killed when its resident memory or physical footprint (including compressed memory) goes over-ram.
+- Linux memory:-ram is enforced only throughRLIMIT_ASz. Allocations past it fail; the job isn't killed for memory.
+- Ownership: any user cancancel ormigrate any job.
+- Migration grace period: a job that exits on its own within the 2 s grace period still counts as migrated and is queued again.
+- Dead workers: a worker is declared DEAD only after 3 missed heartbeats (~6 s), even if its connection closes earlier.
+- Failed dependencies: depending on a job that has already failed creates the new job as CANCELLED instead of rejecting it.
+- Program paths: the client resolves./prog to a full path on its own machine, and sends the path as typed if the file isn't there. The scheduler must be able to read that path.
