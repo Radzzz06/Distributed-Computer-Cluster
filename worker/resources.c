@@ -221,6 +221,14 @@ static int get_process_details(pid_t pid,
         task_info.pti_total_system;
 
     *memory_bytes = task_info.pti_resident_size;
+
+    struct rusage_info_v2 rusage;
+
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&rusage) == 0 &&
+        rusage.ri_phys_footprint > *memory_bytes)
+    {
+        *memory_bytes = rusage.ri_phys_footprint;
+    }
     *page_faults = task_info.pti_faults;
 
     return 0;

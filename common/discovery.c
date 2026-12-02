@@ -4,6 +4,8 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,19 +14,86 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+// Set by the caller (e.g. the client's Ctrl+C flag). When it becomes non-zero, discovery stops.
+static volatile sig_atomic_t *cancel_flag = NULL;
 
-static void send_to(int fd, const char *ip, int discovery_port)
+void discovery_set_cancel_flag(volatile sig_atomic_t *flag)
+{
+    cancel_flag = flag;
+}
+
+static int cancelled(void)
+{
+    return cancel_flag != NULL && *cancel_flag;
+}
+
+// Returns 0 if the packet was sent
+static int send_to_addr(int fd, struct in_addr addr, int discovery_port)
 {
     struct sockaddr_in destination;
 
     memset(&destination, 0, sizeof(destination));
     destination.sin_family = AF_INET;
     destination.sin_port = htons(discovery_port);
-    inet_pton(AF_INET, ip, &destination.sin_addr);  
+    destination.sin_addr = addr;
 
-    if (sendto( fd, DISCOVERY_REQ, strlen(DISCOVERY_REQ), 0, (struct sockaddr *)&destination, sizeof(destination) ) < 0)
+    if (sendto(fd, DISCOVERY_REQ, strlen(DISCOVERY_REQ), 0, (struct sockaddr *)&destination, sizeof(destination)) < 0)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+static void send_to(int fd, const char *ip, int discovery_port)
+{
+    struct in_addr addr;
+
+    if (inet_pton(AF_INET, ip, &addr) != 1)
+    {
+        return;
+    }
+    if (send_to_addr(fd, addr, discovery_port) != 0)
     {
         log_line("discovery: send to %s failed: %s", ip, strerror(errno));
+    }
+}
+
+// Broadcast to every network the machine is on
+static void send_broadcasts(int fd, int discovery_port)
+{
+    struct ifaddrs *list = NULL;
+    int sent = 0;
+
+    if (getifaddrs(&list) == 0)
+    {
+        for (struct ifaddrs *ifa = list; ifa != NULL; ifa = ifa->ifa_next)
+        {
+            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET ||
+                !(ifa->ifa_flags & IFF_UP) || !(ifa->ifa_flags & IFF_BROADCAST) ||
+                (ifa->ifa_flags & IFF_LOOPBACK) || ifa->ifa_broadaddr == NULL)
+            {
+                continue;
+            }
+
+            struct in_addr bcast = ((struct sockaddr_in *)ifa->ifa_broadaddr)->sin_addr;
+            if (send_to_addr(fd, bcast, discovery_port) == 0)
+            {
+                sent++;
+            }
+        }
+        freeifaddrs(list);
+    }
+
+    struct in_addr all;
+    all.s_addr = htonl(INADDR_BROADCAST);
+    if (send_to_addr(fd, all, discovery_port) == 0)
+    {
+        sent++;
+    }
+
+    if (sent == 0)
+    {
+        log_line("discovery: no network to broadcast on (only this machine will be asked)");
     }
 }
 
@@ -68,13 +137,25 @@ int discovery_find( char *ip, size_t ip_size, int *port, int discovery_port, con
 
     for (retries = 0; retries < DISCOVERY_RETRIES; retries++)
     {
+        if (cancelled())
+        {
+            close(fd);
+            return -1;
+        }
+
         log_line("discovery: looking for scheduler (try %d/%d)",retries + 1, DISCOVERY_RETRIES);
 
-        send_to(fd, "255.255.255.255", discovery_port);  // every laptop on the network 
-        send_to(fd, "127.0.0.1", discovery_port);        // this same laptop 
+        send_broadcasts(fd, discovery_port);       // every laptop on the network
+        send_to(fd, "127.0.0.1", discovery_port);  // this same laptop
 
         while (1)
         {
+            if (cancelled())
+            {
+                close(fd);
+                return -1;
+            }
+
             fd_set readfds;
             struct timeval timeout;
             socklen_t sender_len = sizeof(sender);

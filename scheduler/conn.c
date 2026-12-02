@@ -174,7 +174,7 @@ static int valid_username(const char *s){
     if (len == 0 || len >= MAX_USER_LEN) return 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (!isalnum(c) && c != '_' && c != '-') return 0;
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.') return 0;
     }
     return 1;
 }

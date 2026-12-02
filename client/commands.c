@@ -75,7 +75,15 @@ static void append_word(char *out, size_t size, const char *word)
         out[used++] = ' ';
         out[used] = '\0';
     }
-    snprintf(out + used, size - used, "%s", word);
+    for (const char *p = word; *p != '\0' && used + 2 < size; p++)
+    {
+        if (*p == ' ' || *p == '\t')
+        {
+            out[used++] = '\\';
+        }
+        out[used++] = *p;
+    }
+    out[used] = '\0';
 }
 
 // Is this word one of the submit flags?
@@ -104,10 +112,11 @@ static cmd_result_t prepare_submit(char *words[], int n, cmd_t *cmd)
     snprintf(binary, sizeof(binary), "%s", words[1]);
     if (strchr(words[1], '/') != NULL) 
     {
-        if (realpath(words[1], binary) == NULL) 
+        // Resolve it when the file is on this machine. Otherwise send the path as typed: the scheduler may be on another laptop where it does exist.
+        char resolved[PATH_MAX];
+        if (realpath(words[1], resolved) != NULL)
         {
-            display_info("Error: binary '%s' not found.", words[1]);
-            return CMD_INVALID;
+            snprintf(binary, sizeof(binary), "%s", resolved);
         }
     }
 

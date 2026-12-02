@@ -13,12 +13,16 @@
 // First word of the command is the program path
 static void program_path(const job_t *job, char *path, size_t size)
 {
-    snprintf(path, size, "%s", job->cmd);
-    char *space = strchr(path, ' ');
-    if (space != NULL)
+    size_t used = 0;
+    for (const char *p = job->cmd; *p != '\0' && *p != ' ' && used + 1 < size; p++)
     {
-        *space = '\0';
+        if (*p == '\\' && p[1] != '\0')
+        {
+            p++;
+        }
+        path[used++] = *p;
     }
+    path[used] = '\0';
 }
 
 void cache_prepare_job(job_t *job)

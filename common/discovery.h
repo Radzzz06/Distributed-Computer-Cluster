@@ -1,7 +1,10 @@
 #ifndef DISCOVERY_H
 #define DISCOVERY_H
 
+#include <signal.h>
 #include <stddef.h>
+
+void discovery_set_cancel_flag(volatile sig_atomic_t *flag);
 
 int discovery_find(
     char *ip,

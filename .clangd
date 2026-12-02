@@ -1,2 +1,2 @@
 CompileFlags:
-  Add: [-Icommon]
+  Add: [-I../common, -Icommon, -D_DARWIN_C_SOURCE, -std=c11, -pthread, -Wall, -Wextra]

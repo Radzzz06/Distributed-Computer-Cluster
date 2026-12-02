@@ -56,9 +56,12 @@ static int to_int(const char *s, int *out){
 static void cmd_submit(conn_t *c, char *line){
     char *words[MAX_WORDS];
     int n = 0;
-    char *save = NULL;
-    for (char *w = strtok_r(line, " \t", &save); w != NULL && n < MAX_WORDS; w = strtok_r(NULL, " \t", &save))
-        words[n++] = w;
+    for (char *p = line; *p != '\0' && n < MAX_WORDS; ) {
+        while (*p == ' ' || *p == '\t') *p++ = '\0';
+        if (*p == '\0') break;
+        words[n++] = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p += (*p == '\\' && p[1] != '\0') ? 2 : 1;
+    }
 
     job_t tmpl;
     memset(&tmpl, 0, sizeof(tmpl));

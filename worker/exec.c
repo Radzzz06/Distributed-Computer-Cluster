@@ -545,7 +545,6 @@ static int read_new_output(
     }
 }
 
-/* Remove the temporary directory and its output file. */
 /*
  * Delete a directory and everything in it: the output file, a copied
  * binary, the checkpoint folder and whatever the job itself created.
@@ -962,12 +961,6 @@ int worker_execute_job_with_files(
             return -1;
         }
     }
-    else
-    {
-        fprintf(stderr,
-                "Warning: Worker is not running as root; "
-                "job privilege dropping is disabled.\n");
-    }
 
     /*
      * Every job gets $OSN_CHECKPOINT_DIR. A checkpoint from an earlier run
@@ -1294,7 +1287,6 @@ int worker_execute_job_with_files(
                 {
                     update_resource_usage(job->id, pid, &process_usage, result);
 
-#ifdef __APPLE__
                     if (job->ram_mb > 0 &&
                         process_usage.memory_usage_mb >
                             (uint64_t)job->ram_mb)
@@ -1315,7 +1307,6 @@ int worker_execute_job_with_files(
 
                         child_finished = 1;
                     }
-#endif
 
                     send_new_checkpoint(job->id, checkpoint_dir,
                                         &checkpoint_last, files);

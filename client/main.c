@@ -16,6 +16,8 @@
 #include <unistd.h>
 #include <ctype.h>
 
+static int valid_username(const char *s);
+
 // Client state
 static int sock = -1;  // TCP socket to the scheduler
 static char username[MAX_USER_LEN] = "";
@@ -95,22 +97,31 @@ static int parse_args(int argc, char *argv[])
     return 0;
 }
 
-// Reads one line straight from fd 0, one byte at a time
+// Reads one line straight from fd 0, one byte at a time.
+// Returns the line length (0 for an empty line), or -1 on end of input or Ctrl+C.
+// Characters past size-1 are read and dropped, so they don't spill into the next line.
 static int read_line_raw(char *buf, size_t size)
 {
     size_t len = 0;
+    int got_any = 0;
     char c;
 
-    while (len + 1 < size) 
+    while (1)
     {
         ssize_t n = read(STDIN_FILENO, &c, 1);
-        if (n <= 0) 
+        if (n < 0 && errno == EINTR)
         {
-            if (n < 0 && errno == EINTR) continue;
+            if (got_sigint) return -1;
+            continue;
+        }
+        if (n <= 0)
+        {
+            if (!got_any) return -1; // stdin closed before anything was typed
             break;
         }
+        got_any = 1;
         if (c == '\n') break;
-        if (c != '\r') buf[len++] = c;
+        if (c != '\r' && len + 1 < size) buf[len++] = c;
     }
     buf[len] = '\0';
     return (int)len;
@@ -143,9 +154,10 @@ static int ask_username(void)
         fflush(stdout);
 
         char line[128];
-        if (read_line_raw(line, sizeof(line)) <= 0) 
+        if (read_line_raw(line, sizeof(line)) < 0)
         {
-            return -1; // stdin closed
+            if (got_sigint) printf("\n");
+            return -1; // stdin closed or Ctrl+C
         }
         if (!valid_username(line))
         {
@@ -165,8 +177,13 @@ static int connect_and_login(void)
 
     const char *fb_ip = (fallback_ip[0] != '\0') ? fallback_ip : NULL;
 
-    if (discovery_find(ip, sizeof(ip), &port, discovery_port, fb_ip, fallback_port) != 0) 
+    if (discovery_find(ip, sizeof(ip), &port, discovery_port, fb_ip, fallback_port) != 0)
     {
+        if (got_sigint)
+        {
+            printf("\n");
+            return -1;   // Ctrl+C during discovery: just quit
+        }
         display_info("Could not find the scheduler (no discovery reply, no fallback).");
         return -1;
     }
@@ -202,9 +219,11 @@ static int connect_and_login(void)
     }
 
     int ok = (type == MSG_LOGIN_OK);
-    if (!ok && type == MSG_ERROR) 
+    if (!ok && type == MSG_ERROR)
     {
-        display_error(payload, len);
+        const char *text = payload;
+        while (len > 0 && text[len - 1] == '\0') len--;
+        display_error(text, len);
     }
     free(payload);
 
@@ -425,6 +444,9 @@ int main(int argc, char *argv[])
     sa.sa_handler = on_sigint;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
+
+    // Ctrl+C stops a scheduler search instead of being ignored
+    discovery_set_cancel_flag(&got_sigint);
 
     // Writing to a closed socket should give an error, not kill us
     signal(SIGPIPE, SIG_IGN);
