@@ -183,7 +183,6 @@ static void *job_thread(void *arg)
     if (run->binary_path[0] != '\0')
     {
         files.binary_path = run->binary_path;
-        cache_mark_used(run->job.binary_hash);
     }
 
     if (result != NULL)
@@ -223,8 +222,17 @@ static void start_run(run_t *run)
 
     wlog("Job %d ASSIGNED, forking...", run->job.id);
 
+    if (run->binary_path[0] != '\0')
+    {
+        cache_mark_used(run->job.binary_hash);
+    }
+
     if (pthread_create(&thread, NULL, job_thread, run) != 0)
     {
+        if (run->binary_path[0] != '\0')
+        {
+            cache_release(run->job.binary_hash);
+        }
         fail_unstarted(run, JOB_RESULT_FAIL, 0,
                        "Worker could not start a job thread");
         return;
